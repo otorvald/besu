@@ -23,6 +23,7 @@ import org.hyperledger.besu.consensus.common.bft.BftProtocolSchedule;
 import org.hyperledger.besu.datatypes.Address;
 import org.hyperledger.besu.ethereum.ProtocolContext;
 import org.hyperledger.besu.ethereum.blockcreation.AbstractBlockCreator;
+import org.hyperledger.besu.ethereum.blockcreation.txselection.ratem.RatemContext;
 import org.hyperledger.besu.ethereum.core.BlockHeader;
 import org.hyperledger.besu.ethereum.core.BlockHeaderBuilder;
 import org.hyperledger.besu.ethereum.core.MiningConfiguration;
@@ -67,6 +68,45 @@ public class BftBlockCreator extends AbstractBlockCreator {
       final ProtocolSchedule protocolSchedule,
       final BftExtraDataCodec bftExtraDataCodec,
       final EthScheduler ethScheduler) {
+    this(
+        miningConfiguration,
+        forksSchedule,
+        localAddress,
+        extraDataCalculator,
+        transactionPool,
+        protocolContext,
+        protocolSchedule,
+        bftExtraDataCodec,
+        ethScheduler,
+        Optional.empty());
+  }
+
+  /**
+   * Instantiates a new Bft block creator, optionally using the RATEM resource-aware transaction
+   * selection.
+   *
+   * @param miningConfiguration the mining parameters
+   * @param forksSchedule the forks schedule
+   * @param localAddress the local address
+   * @param extraDataCalculator the extra data calculator
+   * @param transactionPool the pending transactions
+   * @param protocolContext the protocol context
+   * @param protocolSchedule the protocol schedule
+   * @param bftExtraDataCodec the bft extra data codec
+   * @param ethScheduler the scheduler for asynchronous block creation tasks
+   * @param maybeRatemContext the RATEM context, if present RATEM is used to select transactions
+   */
+  public BftBlockCreator(
+      final MiningConfiguration miningConfiguration,
+      final ForksSchedule<? extends BftConfigOptions> forksSchedule,
+      final Address localAddress,
+      final ExtraDataCalculator extraDataCalculator,
+      final TransactionPool transactionPool,
+      final ProtocolContext protocolContext,
+      final ProtocolSchedule protocolSchedule,
+      final BftExtraDataCodec bftExtraDataCodec,
+      final EthScheduler ethScheduler,
+      final Optional<RatemContext> maybeRatemContext) {
     super(
         miningConfiguration.setCoinbase(localAddress),
         miningBeneficiaryCalculator(protocolSchedule),
@@ -74,7 +114,8 @@ public class BftBlockCreator extends AbstractBlockCreator {
         transactionPool,
         protocolContext,
         protocolSchedule,
-        ethScheduler);
+        ethScheduler,
+        maybeRatemContext);
     this.bftExtraDataCodec = bftExtraDataCodec;
   }
 

@@ -39,6 +39,8 @@ import org.hyperledger.besu.datatypes.Address;
 import org.hyperledger.besu.datatypes.Hash;
 import org.hyperledger.besu.datatypes.Wei;
 import org.hyperledger.besu.ethereum.core.Transaction;
+import org.hyperledger.besu.ethereum.core.ratem.ResourceVector;
+import org.hyperledger.besu.ethereum.eth.transactions.ratem.TransactionResourceEstimator;
 
 import java.util.Collection;
 import java.util.List;
@@ -59,6 +61,8 @@ public abstract class PendingTransaction
   private volatile byte score;
 
   private int memorySize = NOT_INITIALIZED;
+  // RATEM resource estimate, computed at most once per transaction
+  private volatile ResourceVector resourceVector;
 
   private PendingTransaction(
       final Transaction transaction, final byte score, final long addedAt, final long sequence) {
@@ -151,7 +155,33 @@ public abstract class PendingTransaction
     }
   }
 
-  public abstract PendingTransaction detachedCopy();
+  /**
+   * Returns the RATEM resource estimate of this transaction. The estimate is computed once, when
+   * the transaction is admitted to the pool with RATEM enabled, or lazily on first access.
+   *
+   * @return the estimated resource vector
+   */
+  public ResourceVector getResourceVector() {
+    ResourceVector vector = resourceVector;
+    if (vector == null) {
+      vector = TransactionResourceEstimator.estimate(transaction);
+      resourceVector = vector;
+    }
+    return vector;
+  }
+
+  /**
+   * Creates a copy of this pending transaction that does not share mutable state with it.
+   *
+   * @return the copy
+   */
+  public PendingTransaction detachedCopy() {
+    final PendingTransaction copy = createDetachedCopy();
+    copy.resourceVector = resourceVector;
+    return copy;
+  }
+
+  protected abstract PendingTransaction createDetachedCopy();
 
   private int computeMemorySize() {
     return switch (transaction.getType()) {
@@ -341,7 +371,7 @@ public abstract class PendingTransaction
     }
 
     @Override
-    public PendingTransaction detachedCopy() {
+    protected PendingTransaction createDetachedCopy() {
       return new Local(getSequence(), getScore(), getTransaction().detachedCopy());
     }
 
@@ -369,7 +399,7 @@ public abstract class PendingTransaction
       }
 
       @Override
-      public PendingTransaction detachedCopy() {
+      protected PendingTransaction createDetachedCopy() {
         return new Priority(getSequence(), getScore(), getTransaction().detachedCopy());
       }
 
@@ -395,7 +425,7 @@ public abstract class PendingTransaction
     }
 
     @Override
-    public PendingTransaction detachedCopy() {
+    protected PendingTransaction createDetachedCopy() {
       return new Remote(getSequence(), getScore(), getTransaction().detachedCopy());
     }
 
@@ -423,7 +453,7 @@ public abstract class PendingTransaction
       }
 
       @Override
-      public PendingTransaction detachedCopy() {
+      protected PendingTransaction createDetachedCopy() {
         return new Priority(getSequence(), getScore(), getTransaction().detachedCopy());
       }
 
@@ -456,7 +486,7 @@ public abstract class PendingTransaction
     int BLOBS_WITH_COMMITMENTS_SIZE = 48;
     int BLOB_PROOF_BUNDLE_SIZE_V0 = 131536;
     int BLOB_PROOF_BUNDLE_SIZE_V1 = 393576;
-    int PENDING_TRANSACTION_SHALLOW_SIZE = 40;
+    int PENDING_TRANSACTION_SHALLOW_SIZE = 48;
 
     /**
      * This calculation is for an immutable List

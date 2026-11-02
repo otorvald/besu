@@ -27,6 +27,9 @@ import static org.hyperledger.besu.plugin.data.TransactionSelectionResult.TX_EVA
 
 import org.hyperledger.besu.datatypes.Address;
 import org.hyperledger.besu.datatypes.Wei;
+import org.hyperledger.besu.ethereum.blockcreation.txselection.ratem.RatemCandidateOrdering;
+import org.hyperledger.besu.ethereum.blockcreation.txselection.ratem.RatemContext;
+import org.hyperledger.besu.ethereum.blockcreation.txselection.ratem.RatemResourceTracer;
 import org.hyperledger.besu.ethereum.blockcreation.txselection.selectors.AbstractTransactionSelector;
 import org.hyperledger.besu.ethereum.blockcreation.txselection.selectors.BlobPriceTransactionSelector;
 import org.hyperledger.besu.ethereum.blockcreation.txselection.selectors.BlobSizeTransactionSelector;
@@ -36,6 +39,7 @@ import org.hyperledger.besu.ethereum.blockcreation.txselection.selectors.BlockSi
 import org.hyperledger.besu.ethereum.blockcreation.txselection.selectors.MinPriorityFeePerGasTransactionSelector;
 import org.hyperledger.besu.ethereum.blockcreation.txselection.selectors.PriceTransactionSelector;
 import org.hyperledger.besu.ethereum.blockcreation.txselection.selectors.ProcessingResultTransactionSelector;
+import org.hyperledger.besu.ethereum.blockcreation.txselection.selectors.RatemResourceBudgetTransactionSelector;
 import org.hyperledger.besu.ethereum.blockcreation.txselection.selectors.SkipSenderTransactionSelector;
 import org.hyperledger.besu.ethereum.chain.Blockchain;
 import org.hyperledger.besu.ethereum.core.MiningConfiguration;
@@ -59,6 +63,7 @@ import org.hyperledger.besu.evm.tracing.OperationTracer;
 import org.hyperledger.besu.evm.worldstate.WorldUpdater;
 import org.hyperledger.besu.plugin.data.TransactionSelectionResult;
 import org.hyperledger.besu.plugin.services.TransactionSelectionService;
+import org.hyperledger.besu.plugin.services.metrics.OperationTimer;
 import org.hyperledger.besu.plugin.services.txselection.BlockTransactionSelectionService;
 import org.hyperledger.besu.plugin.services.txselection.PluginTransactionSelector;
 import org.hyperledger.besu.plugin.services.txselection.SelectorsStateManager;
@@ -126,6 +131,9 @@ public class BlockTransactionSelector implements BlockTransactionSelectionServic
   private final long blockTxsSelectionMaxTimeNanos;
   private final long pluginTxsSelectionMaxTimeNanos;
   private final Optional<BlockAccessList.BlockAccessListBuilder> maybeBlockAccessListBuilder;
+  private final Optional<RatemContext> maybeRatemContext;
+  private final Optional<RatemResourceBudgetTransactionSelector> maybeRatemSelector;
+  private final long selectionStartMillis;
 
   private WorldUpdater blockWorldStateUpdater;
   private WorldUpdater txWorldStateUpdater;
@@ -151,6 +159,40 @@ public class BlockTransactionSelector implements BlockTransactionSelectionServic
       final EthScheduler ethScheduler,
       final SelectorsStateManager selectorsStateManager,
       final Optional<BlockAccessList.BlockAccessListBuilder> maybeBlockAccessListBuilder) {
+    this(
+        miningConfiguration,
+        transactionProcessor,
+        blockchain,
+        worldState,
+        transactionPool,
+        processableBlockHeader,
+        transactionReceiptFactory,
+        miningBeneficiary,
+        blobGasPrice,
+        protocolSpec,
+        pluginTransactionSelector,
+        ethScheduler,
+        selectorsStateManager,
+        maybeBlockAccessListBuilder,
+        Optional.empty());
+  }
+
+  public BlockTransactionSelector(
+      final MiningConfiguration miningConfiguration,
+      final MainnetTransactionProcessor transactionProcessor,
+      final Blockchain blockchain,
+      final MutableWorldState worldState,
+      final TransactionPool transactionPool,
+      final ProcessableBlockHeader processableBlockHeader,
+      final AbstractBlockProcessor.TransactionReceiptFactory transactionReceiptFactory,
+      final Address miningBeneficiary,
+      final Wei blobGasPrice,
+      final ProtocolSpec protocolSpec,
+      final PluginTransactionSelector pluginTransactionSelector,
+      final EthScheduler ethScheduler,
+      final SelectorsStateManager selectorsStateManager,
+      final Optional<BlockAccessList.BlockAccessListBuilder> maybeBlockAccessListBuilder,
+      final Optional<RatemContext> maybeRatemContext) {
     this.transactionProcessor = transactionProcessor;
     this.blockchain = blockchain;
     this.worldState = worldState;
@@ -166,12 +208,30 @@ public class BlockTransactionSelector implements BlockTransactionSelectionServic
             transactionPool);
     this.selectorsStateManager = selectorsStateManager;
     this.transactionSelectionService = miningConfiguration.getTransactionSelectionService();
+    this.maybeRatemContext = maybeRatemContext;
+    this.selectionStartMillis = maybeRatemContext.map(r -> r.clock().millis()).orElse(0L);
+    // RATEM measures the resources actually used by each tx, only while building blocks
+    final Optional<RatemResourceTracer> maybeRatemTracer =
+        maybeRatemContext.map(
+            unused -> new RatemResourceTracer(pluginTransactionSelector.getOperationTracer()));
+    this.maybeRatemSelector =
+        maybeRatemContext.map(
+            ratemContext ->
+                new RatemResourceBudgetTransactionSelector(
+                    blockSelectionContext,
+                    selectorsStateManager,
+                    ratemContext,
+                    maybeRatemTracer.get(),
+                    selectionStartMillis));
     this.transactionSelectors =
         createTransactionSelectors(
             blockSelectionContext, selectorsStateManager, maybeBlockAccessListBuilder);
     this.pluginTransactionSelector = pluginTransactionSelector;
     this.operationTracer =
-        new InterruptibleOperationTracer(pluginTransactionSelector.getOperationTracer());
+        new InterruptibleOperationTracer(
+            maybeRatemTracer
+                .<OperationTracer>map(tracer -> tracer)
+                .orElseGet(pluginTransactionSelector::getOperationTracer));
     this.blockWorldStateUpdater = worldState.updater();
     this.txWorldStateUpdater = blockWorldStateUpdater.updater();
     final var blockTxsSelectionMaxTime =
@@ -186,16 +246,25 @@ public class BlockTransactionSelector implements BlockTransactionSelectionServic
       final BlockSelectionContext context,
       final SelectorsStateManager selectorsStateManager,
       final Optional<BlockAccessList.BlockAccessListBuilder> maybeBlockAccessListBuilder) {
-    return List.of(
-        new SkipSenderTransactionSelector(context),
-        new BlockSizeTransactionSelector(context, selectorsStateManager),
-        new BlobSizeTransactionSelector(context, selectorsStateManager),
-        new PriceTransactionSelector(context),
-        new BlobPriceTransactionSelector(context),
-        new MinPriorityFeePerGasTransactionSelector(context),
-        new BlockRlpSizeTransactionSelector(context, selectorsStateManager),
-        new ProcessingResultTransactionSelector(context),
-        new BlockAccessListItemBudgetTransactionSelector(context, maybeBlockAccessListBuilder));
+    final List<AbstractTransactionSelector> selectors =
+        List.of(
+            new SkipSenderTransactionSelector(context),
+            new BlockSizeTransactionSelector(context, selectorsStateManager),
+            new BlobSizeTransactionSelector(context, selectorsStateManager),
+            new PriceTransactionSelector(context),
+            new BlobPriceTransactionSelector(context),
+            new MinPriorityFeePerGasTransactionSelector(context),
+            new BlockRlpSizeTransactionSelector(context, selectorsStateManager),
+            new ProcessingResultTransactionSelector(context),
+            new BlockAccessListItemBudgetTransactionSelector(context, maybeBlockAccessListBuilder));
+    if (maybeRatemSelector.isEmpty()) {
+      return selectors;
+    }
+    // RATEM goes last: the budget is only checked for txs that passed the cheaper checks, and
+    // resources are only accumulated for txs accepted by all the other selectors
+    final List<AbstractTransactionSelector> withRatem = new ArrayList<>(selectors);
+    withRatem.add(maybeRatemSelector.get());
+    return List.copyOf(withRatem);
   }
 
   /**
@@ -208,12 +277,37 @@ public class BlockTransactionSelector implements BlockTransactionSelectionServic
    *     evaluation.
    */
   public TransactionSelectionResults buildTransactionListForBlock() {
-    blockSelectionContext.transactionPool().selectTransactions(this::timeLimitedSelection);
+    if (maybeRatemContext.isPresent()) {
+      final OperationTimer.TimingContext ratemTimer =
+          maybeRatemContext.get().metrics().startSelectionTimer();
+      try {
+        blockSelectionContext.transactionPool().selectTransactions(this::timeLimitedSelection);
+      } finally {
+        ratemTimer.stopTimer();
+      }
+      logRatemSelectionSummary();
+    } else {
+      blockSelectionContext.transactionPool().selectTransactions(this::timeLimitedSelection);
+    }
     LOG.atTrace()
         .setMessage("Transaction selection result {}")
         .addArgument(transactionSelectionResults::toTraceLog)
         .log();
     return transactionSelectionResults;
+  }
+
+  private void logRatemSelectionSummary() {
+    final RatemContext ratemContext = maybeRatemContext.get();
+    final RatemResourceBudgetTransactionSelector ratemSelector = maybeRatemSelector.get();
+    final var budget = ratemContext.configuration().blockBudget();
+    final var used = ratemSelector.getUsedResources();
+    ratemContext.metrics().recordBlockUtilization(used, budget);
+    LOG.info(
+        "RATEM block {} selection completed: included={}, deferred={}, resources={}",
+        blockSelectionContext.pendingBlockHeader().getNumber(),
+        transactionSelectionResults.getSelectedTransactions().size(),
+        ratemSelector.getDeferredCount(),
+        used.toUtilizationString(budget));
   }
 
   public void cancel() {
@@ -225,8 +319,20 @@ public class BlockTransactionSelector implements BlockTransactionSelectionServic
   }
 
   private Map<PendingTransaction, TransactionSelectionResult> timeLimitedSelection(
-      final List<PendingTransaction> candidatePendingTransactions) {
+      final List<PendingTransaction> poolCandidates) {
     final long startTime = System.nanoTime();
+
+    final List<PendingTransaction> candidatePendingTransactions =
+        maybeRatemContext
+            .map(
+                ratemContext ->
+                    RatemCandidateOrdering.order(
+                        poolCandidates,
+                        ratemContext.profiles()::estimate,
+                        blockSelectionContext.pendingBlockHeader().getBaseFee(),
+                        selectionStartMillis,
+                        ratemContext.configuration()))
+            .orElse(poolCandidates);
 
     selectorsStateManager.blockSelectionStarted();
 

@@ -30,6 +30,7 @@ import org.hyperledger.besu.datatypes.Address;
 import org.hyperledger.besu.datatypes.Wei;
 import org.hyperledger.besu.ethereum.ProtocolContext;
 import org.hyperledger.besu.ethereum.blockcreation.BlockCreator;
+import org.hyperledger.besu.ethereum.blockcreation.txselection.ratem.RatemContext;
 import org.hyperledger.besu.ethereum.core.BlockHeader;
 import org.hyperledger.besu.ethereum.core.MiningConfiguration;
 import org.hyperledger.besu.ethereum.eth.manager.EthScheduler;
@@ -119,7 +120,17 @@ public class BftBlockCreatorFactory<T extends BftConfigOptions> {
         protocolContext,
         protocolSchedule,
         bftExtraDataCodec,
-        ethScheduler);
+        ethScheduler,
+        ratemContext());
+  }
+
+  /**
+   * The RATEM context used by the created block creators. RATEM is not supported by default.
+   *
+   * @return the RATEM context, empty if the RATEM transaction selection is not used
+   */
+  protected Optional<RatemContext> ratemContext() {
+    return Optional.empty();
   }
 
   /**

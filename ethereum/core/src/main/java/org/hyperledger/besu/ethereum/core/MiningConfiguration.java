@@ -17,6 +17,7 @@ package org.hyperledger.besu.ethereum.core;
 import org.hyperledger.besu.datatypes.Address;
 import org.hyperledger.besu.datatypes.PendingTransaction;
 import org.hyperledger.besu.datatypes.Wei;
+import org.hyperledger.besu.ethereum.core.ratem.RatemConfiguration;
 import org.hyperledger.besu.plugin.data.ProcessableBlockHeader;
 import org.hyperledger.besu.plugin.services.TransactionSelectionService;
 import org.hyperledger.besu.plugin.services.txselection.BlockTransactionSelectionService;
@@ -214,6 +215,16 @@ public abstract class MiningConfiguration {
   @Value.Default
   public Unstable getUnstable() {
     return Unstable.DEFAULT;
+  }
+
+  /**
+   * Returns the configuration of the experimental RATEM resource-aware transaction selection.
+   *
+   * @return the RATEM configuration, disabled by default
+   */
+  @Value.Default
+  public RatemConfiguration getRatemConfiguration() {
+    return RatemConfiguration.DISABLED;
   }
 
   @Value.Default

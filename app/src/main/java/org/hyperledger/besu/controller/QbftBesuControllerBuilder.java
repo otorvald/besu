@@ -84,12 +84,15 @@ import org.hyperledger.besu.datatypes.Address;
 import org.hyperledger.besu.ethereum.ProtocolContext;
 import org.hyperledger.besu.ethereum.api.jsonrpc.methods.JsonRpcMethods;
 import org.hyperledger.besu.ethereum.blockcreation.MiningCoordinator;
+import org.hyperledger.besu.ethereum.blockcreation.txselection.ratem.RatemContext;
+import org.hyperledger.besu.ethereum.blockcreation.txselection.ratem.RatemMetrics;
 import org.hyperledger.besu.ethereum.chain.Blockchain;
 import org.hyperledger.besu.ethereum.chain.MinedBlockObserver;
 import org.hyperledger.besu.ethereum.chain.MutableBlockchain;
 import org.hyperledger.besu.ethereum.core.BlockHeader;
 import org.hyperledger.besu.ethereum.core.MiningConfiguration;
 import org.hyperledger.besu.ethereum.core.Util;
+import org.hyperledger.besu.ethereum.core.ratem.RatemConfiguration;
 import org.hyperledger.besu.ethereum.eth.EthProtocol;
 import org.hyperledger.besu.ethereum.eth.SnapProtocol;
 import org.hyperledger.besu.ethereum.eth.manager.EthProtocolManager;
@@ -214,7 +217,8 @@ public class QbftBesuControllerBuilder extends BesuControllerBuilder {
             miningConfiguration,
             localAddress,
             qbftExtraDataCodec,
-            ethProtocolManager.ethContext().getScheduler());
+            ethProtocolManager.ethContext().getScheduler(),
+            createRatemContext(miningConfiguration));
 
     final ValidatorProvider validatorProvider;
     if (qbftConfig.getStartBlock().isPresent()) {
@@ -464,5 +468,19 @@ public class QbftBesuControllerBuilder extends BesuControllerBuilder {
                 block.getHeader().getGasUsed(),
                 (block.getHeader().getGasUsed() * 100.0) / block.getHeader().getGasLimit(),
                 block.getHash().getBytes().toHexString()));
+  }
+
+  private Optional<RatemContext> createRatemContext(final MiningConfiguration miningConfiguration) {
+    final RatemConfiguration ratemConfiguration = miningConfiguration.getRatemConfiguration();
+    if (!ratemConfiguration.enabled()) {
+      return Optional.empty();
+    }
+    LOG.info(
+        "RATEM resource-aware transaction selection enabled, block budget {}, aging factor {}, max skipped txs {}",
+        ratemConfiguration.blockBudget(),
+        ratemConfiguration.agingFactorAlpha(),
+        ratemConfiguration.maxSkippedTransactions());
+    return Optional.of(
+        new RatemContext(ratemConfiguration, new RatemMetrics(metricsSystem), clock));
   }
 }

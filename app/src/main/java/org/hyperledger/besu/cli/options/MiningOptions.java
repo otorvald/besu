@@ -34,6 +34,8 @@ import org.hyperledger.besu.datatypes.Wei;
 import org.hyperledger.besu.ethereum.core.ImmutableMiningConfiguration;
 import org.hyperledger.besu.ethereum.core.ImmutableMiningConfiguration.MutableInitValues;
 import org.hyperledger.besu.ethereum.core.MiningConfiguration;
+import org.hyperledger.besu.ethereum.core.ratem.RatemConfiguration;
+import org.hyperledger.besu.ethereum.core.ratem.ResourceVector;
 import org.hyperledger.besu.plugin.services.TransactionSelectionService;
 import org.hyperledger.besu.util.number.PositiveNumber;
 
@@ -167,6 +169,56 @@ public class MiningOptions implements CLIOptions<MiningConfiguration> {
         description =
             "Specifies the maximum time, in milliseconds, to wait for block building to complete when only an empty block is available (default: ${DEFAULT-VALUE} milliseconds)")
     private Long posBlockFinalizationTimeoutMs = DEFAULT_POS_BLOCK_FINALIZATION_TIMEOUT_MS;
+
+    @CommandLine.Option(
+        hidden = true,
+        names = {"--Xratem-enabled"},
+        paramLabel = "<Boolean>",
+        description =
+            "Enable the experimental RATEM resource-aware transaction selection, QBFT only (default: ${DEFAULT-VALUE})",
+        fallbackValue = "true",
+        arity = "0..1")
+    private Boolean ratemEnabled = false;
+
+    @CommandLine.Option(
+        hidden = true,
+        names = {"--Xratem-max-cpu"},
+        description =
+            "RATEM block budget for computation, in gas-equivalent units (default: ${DEFAULT-VALUE})")
+    private Long ratemMaxCpu = RatemConfiguration.DEFAULT_MAX_CPU;
+
+    @CommandLine.Option(
+        hidden = true,
+        names = {"--Xratem-max-io-read"},
+        description = "RATEM block budget for state reads (default: ${DEFAULT-VALUE})")
+    private Long ratemMaxIoRead = RatemConfiguration.DEFAULT_MAX_IO_READ;
+
+    @CommandLine.Option(
+        hidden = true,
+        names = {"--Xratem-max-io-write"},
+        description = "RATEM block budget for state writes (default: ${DEFAULT-VALUE})")
+    private Long ratemMaxIoWrite = RatemConfiguration.DEFAULT_MAX_IO_WRITE;
+
+    @CommandLine.Option(
+        hidden = true,
+        names = {"--Xratem-max-memory"},
+        description =
+            "RATEM block budget for EVM memory, in 32-byte words (default: ${DEFAULT-VALUE})")
+    private Long ratemMaxMemory = RatemConfiguration.DEFAULT_MAX_MEMORY;
+
+    @CommandLine.Option(
+        hidden = true,
+        names = {"--Xratem-aging-alpha"},
+        description =
+            "RATEM aging factor, priority increase per second spent in the pool (default: ${DEFAULT-VALUE})")
+    private Double ratemAgingAlpha = RatemConfiguration.DEFAULT_AGING_FACTOR_ALPHA;
+
+    @CommandLine.Option(
+        hidden = true,
+        names = {"--Xratem-max-skipped-txs"},
+        description =
+            "RATEM max number of consecutive transactions deferred for the resource budget, before completing the block (default: ${DEFAULT-VALUE})")
+    private Integer ratemMaxSkippedTxs = RatemConfiguration.DEFAULT_MAX_SKIPPED_TRANSACTIONS;
   }
 
   private TransactionSelectionService transactionSelectionService;
@@ -230,6 +282,8 @@ public class MiningOptions implements CLIOptions<MiningConfiguration> {
           commandLine, "--Xpos-block-finalization-timeout-ms must be positive and ≤ 12000");
     }
 
+    validateRatemOptions(commandLine, genesisConfigOptions);
+
     CommandLineUtils.failIfOptionDoesntMeetRequirement(
         commandLine,
         "--block-txs-selection-max-time can only be used on networks with PoS support in the genesis file,"
@@ -276,6 +330,32 @@ public class MiningOptions implements CLIOptions<MiningConfiguration> {
     }
   }
 
+  private void validateRatemOptions(
+      final CommandLine commandLine, final GenesisConfigOptions genesisConfigOptions) {
+    if (!unstableOptions.ratemEnabled) {
+      return;
+    }
+    if (!genesisConfigOptions.isQbft()) {
+      throw new ParameterException(
+          commandLine, "--Xratem-enabled can only be used with QBFT networks");
+    }
+    if (unstableOptions.ratemMaxCpu <= 0
+        || unstableOptions.ratemMaxIoRead <= 0
+        || unstableOptions.ratemMaxIoWrite <= 0
+        || unstableOptions.ratemMaxMemory <= 0) {
+      throw new ParameterException(
+          commandLine,
+          "--Xratem-max-cpu, --Xratem-max-io-read, --Xratem-max-io-write and --Xratem-max-memory must be positive");
+    }
+    if (!(unstableOptions.ratemAgingAlpha >= 0) || unstableOptions.ratemAgingAlpha.isInfinite()) {
+      throw new ParameterException(
+          commandLine, "--Xratem-aging-alpha must be a non-negative number");
+    }
+    if (unstableOptions.ratemMaxSkippedTxs <= 0) {
+      throw new ParameterException(commandLine, "--Xratem-max-skipped-txs must be positive");
+    }
+  }
+
   static MiningOptions fromConfig(final MiningConfiguration miningConfiguration) {
     final MiningOptions miningOptions = MiningOptions.create();
     miningOptions.setTransactionSelectionService(
@@ -302,6 +382,15 @@ public class MiningOptions implements CLIOptions<MiningConfiguration> {
         miningConfiguration.getUnstable().getPosSlotDuration();
     miningOptions.unstableOptions.posBlockFinalizationTimeoutMs =
         miningConfiguration.getUnstable().getPosBlockFinalizationTimeoutMs();
+
+    final RatemConfiguration ratemConfiguration = miningConfiguration.getRatemConfiguration();
+    miningOptions.unstableOptions.ratemEnabled = ratemConfiguration.enabled();
+    miningOptions.unstableOptions.ratemMaxCpu = ratemConfiguration.blockBudget().cpuCost();
+    miningOptions.unstableOptions.ratemMaxIoRead = ratemConfiguration.blockBudget().ioReadCost();
+    miningOptions.unstableOptions.ratemMaxIoWrite = ratemConfiguration.blockBudget().ioWriteCost();
+    miningOptions.unstableOptions.ratemMaxMemory = ratemConfiguration.blockBudget().memoryCost();
+    miningOptions.unstableOptions.ratemAgingAlpha = ratemConfiguration.agingFactorAlpha();
+    miningOptions.unstableOptions.ratemMaxSkippedTxs = ratemConfiguration.maxSkippedTransactions();
 
     miningConfiguration.getTargetGasLimit().ifPresent(tgl -> miningOptions.targetGasLimit = tgl);
     return miningOptions;
@@ -343,7 +432,22 @@ public class MiningOptions implements CLIOptions<MiningConfiguration> {
                 .posSlotDuration(unstableOptions.posSlotDuration)
                 .posBlockFinalizationTimeoutMs(unstableOptions.posBlockFinalizationTimeoutMs)
                 .build())
+        .ratemConfiguration(createRatemConfiguration())
         .build();
+  }
+
+  private RatemConfiguration createRatemConfiguration() {
+    if (!unstableOptions.ratemEnabled) {
+      return RatemConfiguration.DISABLED;
+    }
+    return RatemConfiguration.enabled(
+        new ResourceVector(
+            unstableOptions.ratemMaxCpu,
+            unstableOptions.ratemMaxIoRead,
+            unstableOptions.ratemMaxIoWrite,
+            unstableOptions.ratemMaxMemory),
+        unstableOptions.ratemAgingAlpha,
+        unstableOptions.ratemMaxSkippedTxs);
   }
 
   @Override

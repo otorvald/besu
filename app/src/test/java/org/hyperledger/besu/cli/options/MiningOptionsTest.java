@@ -34,6 +34,8 @@ import org.hyperledger.besu.ethereum.core.ImmutableMiningConfiguration;
 import org.hyperledger.besu.ethereum.core.ImmutableMiningConfiguration.MutableInitValues;
 import org.hyperledger.besu.ethereum.core.ImmutableMiningConfiguration.Unstable;
 import org.hyperledger.besu.ethereum.core.MiningConfiguration;
+import org.hyperledger.besu.ethereum.core.ratem.RatemConfiguration;
+import org.hyperledger.besu.ethereum.core.ratem.ResourceVector;
 import org.hyperledger.besu.util.number.PositiveNumber;
 
 import java.io.IOException;
@@ -203,6 +205,64 @@ public class MiningOptionsTest extends AbstractCLIOptionsTest<MiningConfiguratio
                 .isEqualTo(Duration.ofMillis(1700L)),
         "--block-txs-selection-max-time",
         "1700");
+  }
+
+  @Test
+  public void ratemIsDisabledByDefault() {
+    internalTestSuccess(
+        miningParams ->
+            assertThat(miningParams.getRatemConfiguration())
+                .isEqualTo(RatemConfiguration.DISABLED));
+  }
+
+  @Test
+  public void ratemOptionsAreCapturedOnQbft() throws IOException {
+    final Path genesisFileQBFT = createFakeGenesisFile(VALID_GENESIS_QBFT_POST_LONDON);
+    internalTestSuccess(
+        miningParams -> {
+          final RatemConfiguration ratem = miningParams.getRatemConfiguration();
+          assertThat(ratem.enabled()).isTrue();
+          assertThat(ratem.blockBudget()).isEqualTo(new ResourceVector(1000, 2000, 300, 4000));
+          assertThat(ratem.agingFactorAlpha()).isEqualTo(0.5);
+          assertThat(ratem.maxSkippedTransactions()).isEqualTo(64);
+        },
+        "--genesis-file",
+        genesisFileQBFT.toString(),
+        "--Xratem-enabled",
+        "--Xratem-max-cpu",
+        "1000",
+        "--Xratem-max-io-read",
+        "2000",
+        "--Xratem-max-io-write",
+        "300",
+        "--Xratem-max-memory",
+        "4000",
+        "--Xratem-aging-alpha",
+        "0.5",
+        "--Xratem-max-skipped-txs",
+        "64");
+  }
+
+  @Test
+  public void ratemRequiresQbft() throws IOException {
+    final Path genesisFileIBFT2 = createFakeGenesisFile(VALID_GENESIS_IBFT2_POST_LONDON);
+    internalTestFailure(
+        "--Xratem-enabled can only be used with QBFT networks",
+        "--genesis-file",
+        genesisFileIBFT2.toString(),
+        "--Xratem-enabled");
+  }
+
+  @Test
+  public void ratemBudgetMustBePositive() throws IOException {
+    final Path genesisFileQBFT = createFakeGenesisFile(VALID_GENESIS_QBFT_POST_LONDON);
+    internalTestFailure(
+        "--Xratem-max-cpu, --Xratem-max-io-read, --Xratem-max-io-write and --Xratem-max-memory must be positive",
+        "--genesis-file",
+        genesisFileQBFT.toString(),
+        "--Xratem-enabled",
+        "--Xratem-max-io-write",
+        "0");
   }
 
   @Test

@@ -127,6 +127,10 @@ public class TransactionPoolFactory {
             transactionPoolConfiguration,
             blobCache);
 
+    if (miningConfiguration.getRatemConfiguration().enabled()) {
+      transactionPool.enableResourceProfiling();
+    }
+
     final TransactionsMessageHandler transactionsMessageHandler =
         new TransactionsMessageHandler(
             ethContext.getScheduler(),

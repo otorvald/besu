@@ -26,6 +26,7 @@ import org.hyperledger.besu.datatypes.Wei;
 import org.hyperledger.besu.ethereum.ProtocolContext;
 import org.hyperledger.besu.ethereum.blockcreation.txselection.BlockTransactionSelector;
 import org.hyperledger.besu.ethereum.blockcreation.txselection.TransactionSelectionResults;
+import org.hyperledger.besu.ethereum.blockcreation.txselection.ratem.RatemContext;
 import org.hyperledger.besu.ethereum.core.Block;
 import org.hyperledger.besu.ethereum.core.BlockBody;
 import org.hyperledger.besu.ethereum.core.BlockHeader;
@@ -92,6 +93,7 @@ public abstract class AbstractBlockCreator implements AsyncBlockCreator {
   protected final BlockHeaderFunctions blockHeaderFunctions;
   private final EthScheduler ethScheduler;
   private final AtomicBoolean isCancelled = new AtomicBoolean(false);
+  private final Optional<RatemContext> maybeRatemContext;
   private volatile BlockTransactionSelector selector;
 
   protected AbstractBlockCreator(
@@ -102,6 +104,28 @@ public abstract class AbstractBlockCreator implements AsyncBlockCreator {
       final ProtocolContext protocolContext,
       final ProtocolSchedule protocolSchedule,
       final EthScheduler ethScheduler) {
+    this(
+        miningConfiguration,
+        miningBeneficiaryCalculator,
+        extraDataCalculator,
+        transactionPool,
+        protocolContext,
+        protocolSchedule,
+        ethScheduler,
+        Optional.empty());
+  }
+
+  // when the RATEM context is present, the RATEM resource-aware transaction selection is used
+  protected AbstractBlockCreator(
+      final MiningConfiguration miningConfiguration,
+      final MiningBeneficiaryCalculator miningBeneficiaryCalculator,
+      final ExtraDataCalculator extraDataCalculator,
+      final TransactionPool transactionPool,
+      final ProtocolContext protocolContext,
+      final ProtocolSchedule protocolSchedule,
+      final EthScheduler ethScheduler,
+      final Optional<RatemContext> maybeRatemContext) {
+    this.maybeRatemContext = maybeRatemContext;
     this.miningConfiguration = miningConfiguration;
     this.miningBeneficiaryCalculator = miningBeneficiaryCalculator;
     this.extraDataCalculator = extraDataCalculator;
@@ -436,7 +460,8 @@ public abstract class AbstractBlockCreator implements AsyncBlockCreator {
             pluginTransactionSelector,
             ethScheduler,
             selectorsStateManager,
-            blockAccessListBuilder);
+            blockAccessListBuilder,
+            maybeRatemContext);
 
     if (transactions.isPresent()) {
       return selector.evaluateTransactions(transactions.get());

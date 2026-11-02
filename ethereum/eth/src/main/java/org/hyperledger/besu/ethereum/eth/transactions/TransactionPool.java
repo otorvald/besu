@@ -125,6 +125,8 @@ public class TransactionPool implements BlockAddedObserver {
       Multimaps.synchronizedListMultimap(
           Multimaps.newListMultimap(new HashMap<>(), () -> new ArrayList<>(1)));
 
+  private volatile boolean resourceProfilingEnabled = false;
+
   public TransactionPool(
       final Supplier<PendingTransactions> pendingTransactionsSupplier,
       final ProtocolSchedule protocolSchedule,
@@ -149,6 +151,14 @@ public class TransactionPool implements BlockAddedObserver {
     subscribeDroppedTransactions(
         (transaction, reason) -> unmapBlobsOnTransactionDropped(transaction));
     subscribeDroppedTransactions(transactionBroadcaster);
+  }
+
+  /**
+   * Enables the RATEM resource profiling of transactions at admission to the pool, so that block
+   * building does not need to estimate them.
+   */
+  void enableResourceProfiling() {
+    this.resourceProfilingEnabled = true;
   }
 
   @VisibleForTesting
@@ -252,10 +262,14 @@ public class TransactionPool implements BlockAddedObserver {
         validateTransaction(transaction, isLocal, hasPriority);
 
     if (validationResult.result.isValid()) {
+      final PendingTransaction pendingTransaction =
+          PendingTransaction.newPendingTransaction(transaction, isLocal, hasPriority, score);
+      if (resourceProfilingEnabled) {
+        // RATEM: estimate the resources once, at admission, out of the block building path
+        pendingTransaction.getResourceVector();
+      }
       final TransactionAddedResult status =
-          pendingTransactions.addTransaction(
-              PendingTransaction.newPendingTransaction(transaction, isLocal, hasPriority, score),
-              validationResult.maybeAccount);
+          pendingTransactions.addTransaction(pendingTransaction, validationResult.maybeAccount);
       if (status.isSuccess()) {
         LOG.atTrace()
             .setMessage("Added {} transaction {}")
