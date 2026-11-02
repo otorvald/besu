@@ -1,0 +1,17 @@
+{
+  "name": "transfers_only",
+  "description": "Plain value transfers only: measures the raw throughput ceiling and the overhead of RATEM when it cannot help.",
+  "nodes": 4,
+  "senders": 500,
+  "rate_tps": 500,
+  "duration_seconds": 90,
+  "warmup_seconds": 10,
+  "drain_timeout_seconds": 90,
+  "workload": [
+    {"type": "transfer", "weight": 100, "priority_fee_gwei": [1, 5]}
+  ],
+  "variants": {
+    "vanilla": [],
+    "ratem": ["--Xratem-enabled"]
+  }
+}

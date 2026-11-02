@@ -1,0 +1,21 @@
+{
+  "name": "smoke",
+  "description": "Short end-to-end check of the benchmark harness.",
+  "nodes": 4,
+  "senders": 100,
+  "rate_tps": 100,
+  "duration_seconds": 20,
+  "warmup_seconds": 4,
+  "drain_timeout_seconds": 30,
+  "workload": [
+    {"type": "transfer", "weight": 50, "priority_fee_gwei": [1, 2]},
+    {"type": "erc20_transfer", "weight": 20, "priority_fee_gwei": [1, 3]},
+    {"type": "io_write", "weight": 15, "size": 50, "priority_fee_gwei": [4, 8]},
+    {"type": "io_read", "weight": 10, "size": 50, "priority_fee_gwei": [2, 4]},
+    {"type": "cpu", "weight": 5, "size": 500, "priority_fee_gwei": [2, 4]}
+  ],
+  "variants": {
+    "vanilla": [],
+    "ratem": ["--Xratem-enabled"]
+  }
+}

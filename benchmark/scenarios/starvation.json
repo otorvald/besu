@@ -1,0 +1,19 @@
+{
+  "name": "starvation",
+  "description": "Low fee heavy writers against a flood of high fee transfers: checks that the aging factor prevents starvation of heavy transactions (see latency by type).",
+  "nodes": 4,
+  "senders": 500,
+  "rate_tps": 400,
+  "duration_seconds": 90,
+  "warmup_seconds": 10,
+  "drain_timeout_seconds": 120,
+  "workload": [
+    {"type": "transfer", "weight": 85, "priority_fee_gwei": [8, 12]},
+    {"type": "io_write", "weight": 15, "size": 100, "priority_fee_gwei": [1, 1.5]}
+  ],
+  "variants": {
+    "vanilla": [],
+    "ratem": ["--Xratem-enabled"],
+    "ratem-no-aging": ["--Xratem-enabled", "--Xratem-aging-alpha=0"]
+  }
+}
