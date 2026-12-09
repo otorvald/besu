@@ -631,11 +631,208 @@ def run_e0_b() -> tuple[bool, list[tuple[dict, dict]]]:
     return all_ok, results
 
 
+def run_e0_c() -> tuple[bool, list[tuple[dict, dict]]]:
+    """Batch B3 (~20 min): E0.c 4-step binary search for sustainable capacities + Gate G2 check."""
+    cal_dir = RUNS_ROOT / "calibration"
+    baselines = json.loads((cal_dir / "e0b_baselines.json").read_text())
+    alpha_path = cal_dir / "alpha_ccd1.json"
+    alpha_data = json.loads(alpha_path.read_text())
+
+    g_io_hex = baselines["G_io_hex"]
+    g_tr_hex = baselines["G_tr_hex"]
+
+    specs = [
+        (
+            "io_vanilla_gas",
+            "io_heavy_mixed",
+            "vanilla-gas-io",
+            VariantConfig(args=[], gas_limit=g_io_hex),
+            120.0,
+            280.0,
+            256,
+        ),
+        (
+            "io_ratem_cal",
+            "io_heavy_mixed",
+            "ratem-cal",
+            VariantConfig(
+                args=["--Xratem-enabled", "--Xratem-time-budget-ms=1600"],
+                alpha_file=str(alpha_path),
+            ),
+            100.0,
+            420.0,
+            256,
+        ),
+        (
+            "tr_vanilla_gas",
+            "transfers_only",
+            "vanilla-gas-tr",
+            VariantConfig(args=[], gas_limit=g_tr_hex),
+            600.0,
+            1400.0,
+            512,
+        ),
+    ]
+
+    results: list[tuple[dict, dict]] = []
+    capacities: dict[str, dict] = {}
+    q_idx = 0
+    all_ok = True
+
+    def is_sustainable(m: dict, sm: dict, offered: float) -> bool:
+        if m["status"] != "valid":
+            return False
+        tp = sm.get("throughput") or {}
+        bl = sm.get("blocks") or {}
+        cs = sm.get("consensus") or {}
+        late = bl.get("late_blocks_pct")
+        rc = cs.get("round_change_blocks", 0)
+        incl = tp.get("inclusion_rate", 0.0)
+        conf = tp.get("confirmed_tps", 0.0)
+        return (
+            late is not None
+            and late <= 1.0
+            and rc == 0
+            and incl >= 98.0
+            and conf >= 0.92 * offered
+        )
+
+    for key, scen_name, vname, vc, lo_init, hi_init, conc in specs:
+        lo, hi = lo_init, hi_init
+        best_pass: float | None = None
+        trace = []
+        for step in range(1, 5):
+            mid = round(((lo + hi) / 2.0) / 5.0) * 5.0
+            q_idx += 1
+            s = Scenario.load(SCENARIOS_DIR / f"{scen_name}.json")
+            s.runtime = "docker"
+            s.rate_tps = mid
+            s.duration_seconds = 60
+            s.warmup_seconds = 10
+            s.drain_timeout_seconds = 30
+            s.send_concurrency = conc
+            s.variants = {vname: vc}
+            run_id = f"E0c-{key}-s{step}-r{int(mid)}"
+            m, sm = run_resumable(
+                run_id=run_id,
+                experiment="E0c",
+                scenario=s,
+                variant=vname,
+                variant_config=vc,
+                repetition=1,
+                queue_index=q_idx,
+                require_resource_vectors=(vname == "ratem-cal"),
+                extra_manifest={"capacity_search": key, "step": step, "rate": mid},
+            )
+            results.append((m, sm))
+            sust = is_sustainable(m, sm, mid)
+            tp = sm.get("throughput") or {}
+            bl = sm.get("blocks") or {}
+            ex = sm.get("execution") or {}
+            trace.append(
+                {
+                    "step": step,
+                    "rate": mid,
+                    "status": m["status"],
+                    "sustainable": sust,
+                    "confirmed_tps": tp.get("confirmed_tps"),
+                    "inclusion_rate": tp.get("inclusion_rate"),
+                    "late_pct": bl.get("late_blocks_pct"),
+                    "import_p95_ms": ex.get("import_ms_p95"),
+                }
+            )
+            if sust:
+                best_pass = mid if best_pass is None else max(best_pass, mid)
+                lo = mid
+            else:
+                hi = mid
+
+        cap = best_pass if best_pass is not None else lo_init
+        capacities[key] = {
+            "scenario": scen_name,
+            "variant": vname,
+            "capacity_tps": cap,
+            "rate_80pct_tps": round(0.8 * cap / 5.0) * 5.0,
+            "bracket_final": [lo, hi],
+            "steps": trace,
+        }
+
+    # Gate G2 check
+    r2_tr = (alpha_data.get("train") or {}).get("r2", 0.0)
+    ho = alpha_data.get("holdout") or {}
+    ho_med = ho.get("median_rel_err_pct", 100.0)
+    ho_p95 = ho.get("p95_rel_err_pct", 100.0)
+    g2_pass = (
+        r2_tr >= 0.8
+        and ho_med <= 15.0
+        and ho_p95 <= 30.0
+        and all(c["capacity_tps"] > 0 for c in capacities.values())
+    )
+
+    payload = {
+        "baselines": {
+            "G_io_mgas": baselines["G_io_mgas"],
+            "G_io_hex": g_io_hex,
+            "G_tr_mgas": baselines["G_tr_mgas"],
+            "G_tr_hex": g_tr_hex,
+            "vanilla_timebound_pct": baselines["vanilla_timebound_pct"],
+            "vanilla_timebound_ms": baselines["vanilla_timebound_ms"],
+        },
+        "capacities": capacities,
+        "gate_g2": {
+            "pass": g2_pass,
+            "r2_train": r2_tr,
+            "holdout_median_rel_err_pct": ho_med,
+            "holdout_p95_rel_err_pct": ho_p95,
+        },
+    }
+    (cal_dir / "e0c_capacities.json").write_text(json.dumps(payload, indent=2))
+
+    md_lines = [
+        "# E0.c Sustainable Capacities & Gate G2 Check",
+        "",
+        f"- **Gate G2:** **{'PASS' if g2_pass else 'FAIL'}** "
+        f"(Train R² = {r2_tr:.4f} ≥ 0.80, Holdout median = {ho_med:.2f}% ≤ 15%, p95 = {ho_p95:.2f}% ≤ 30%)",
+        "",
+        "## Summary of Calibrated Capacities",
+        "| Search Key | Scenario | Variant | Capacity (tx/s) | 80% Working Rate (tx/s) |",
+        "|---|---|---|---|---|",
+    ]
+    for k, c in capacities.items():
+        md_lines.append(
+            f"| `{k}` | `{c['scenario']}` | `{c['variant']}` | **{c['capacity_tps']:.0f}** | **{c['rate_80pct_tps']:.0f}** |"
+        )
+    for k, c in capacities.items():
+        md_lines += [
+            "",
+            f"### Trace: `{k}` (`{c['variant']}` on `{c['scenario']}`)",
+            "| Step | Rate (tx/s) | Status | Sustainable | Confirmed TPS | Inclusion (%) | Late (%) | Import p95 (ms) |",
+            "|---|---|---|---|---|---|---|---|",
+        ]
+        for st in c["steps"]:
+            md_lines.append(
+                f"| {st['step']} | {st['rate']:.0f} | {st['status']} | {'YES' if st['sustainable'] else 'no'} | "
+                f"{(st['confirmed_tps'] or 0):.1f} | {(st['inclusion_rate'] or 0):.1f} | "
+                f"{(st['late_pct'] or 0):.1f} | {(st['import_p95_ms'] or 0):.1f} |"
+            )
+    (cal_dir / "e0c_capacities.md").write_text("\n".join(md_lines) + "\n")
+
+    notes = [
+        f"Gate G2: {'PASS' if g2_pass else 'FAIL'}",
+        *[
+            f"{k}: capacity={c['capacity_tps']:.0f} tx/s, 80%={c['rate_80pct_tps']:.0f} tx/s"
+            for k, c in capacities.items()
+        ],
+    ]
+    _write_stage_md("E0_c", results, extra_notes=notes)
+    return g2_pass, results
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
         "--stage",
-        choices=["gas_probe", "smoke", "E11", "gate_g1", "E0_a", "E0_b"],
+        choices=["gas_probe", "smoke", "E11", "gate_g1", "E0_a", "E0_b", "E0_c"],
         required=True,
     )
     args = parser.parse_args()
@@ -665,6 +862,9 @@ def main() -> None:
         sys.exit(0 if ok else 1)
     elif args.stage == "E0_b":
         ok, _ = run_e0_b()
+        sys.exit(0 if ok else 1)
+    elif args.stage == "E0_c":
+        ok, _ = run_e0_c()
         sys.exit(0 if ok else 1)
 
 
