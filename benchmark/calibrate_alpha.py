@@ -25,8 +25,13 @@ from scipy.optimize import nnls
 FEATURES = ["cpu_cost", "io_read_cost", "io_write_cost", "memory_cost", "tx_count"]
 
 
-def load_block_samples(run_dirs: list[Path], target_mode: str = "import_p95") -> list[dict]:
-    """Aggregates per-node rows in blocks.csv into one sample per non-empty block."""
+def load_block_samples(
+    run_dirs: list[Path],
+    target_mode: str = "import_p95",
+    exclude_warmup: bool = True,
+    min_txs: int = 10,
+) -> list[dict]:
+    """Aggregates per-node rows in blocks.csv into one sample per steady-state non-empty block."""
     samples: list[dict] = []
     for run_dir in run_dirs:
         blocks_csv = run_dir / "blocks.csv"
@@ -34,11 +39,16 @@ def load_block_samples(run_dirs: list[Path], target_mode: str = "import_p95") ->
         if not blocks_csv.exists():
             raise FileNotFoundError(f"Missing blocks.csv in {run_dir}")
         scenario = run_dir.name
+        warmup_s = 10.0
+        duration_s = 60.0
         if manifest_path.exists():
             m = json.loads(manifest_path.read_text())
             if m.get("status") == "invalid":
                 continue
-            scenario = m.get("config", {}).get("scenario", scenario)
+            cfg = m.get("config", {})
+            scenario = cfg.get("scenario", scenario)
+            warmup_s = float(cfg.get("warmup_seconds", 10.0))
+            duration_s = float(cfg.get("duration_seconds", 60.0))
 
         by_block: dict[int, list[dict]] = defaultdict(list)
         with open(blocks_csv) as f:
@@ -46,9 +56,18 @@ def load_block_samples(run_dirs: list[Path], target_mode: str = "import_p95") ->
                 num = int(row["number"])
                 by_block[num].append(row)
 
-        for num, rows in sorted(by_block.items()):
+        if not by_block:
+            continue
+        sorted_nums = sorted(by_block)
+        t0 = float(by_block[sorted_nums[0]][0]["observed_at"])
+
+        for num in sorted_nums:
+            rows = by_block[num]
             tx_count = int(rows[0]["tx_count"])
-            if tx_count <= 0:
+            if tx_count < min_txs:
+                continue
+            obs_t = float(rows[0]["observed_at"])
+            if exclude_warmup and (obs_t - t0 < warmup_s or obs_t - t0 > duration_s + 2.0):
                 continue
             # Resource vector (propagated from leader row)
             cpu = _first_float(rows, "cpu_cost")

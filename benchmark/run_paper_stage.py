@@ -326,11 +326,84 @@ def run_e11() -> tuple[bool, list[tuple[dict, dict]]]:
     return all_ok, results
 
 
+def run_e0_a() -> tuple[bool, list[tuple[dict, dict]]]:
+    """Batch B1 (~15-20 min): E0.a data collection (8 runs) + NNLS alpha_k calibration."""
+    mixes = [
+        ("transfers_only", False),
+        ("io_write_heavy", False),
+        ("cpu_heavy", False),
+        ("io_heavy_mixed", True),  # holdout
+    ]
+    vc = VariantConfig(args=["--Xratem-measure-only"])
+    results = []
+    train_dirs: list[Path] = []
+    holdout_dirs: list[Path] = []
+    all_ok = True
+    q_idx = 0
+
+    for rep in (1, 2):
+        for scen_name, is_holdout in mixes:
+            q_idx += 1
+            s = Scenario.load(SCENARIOS_DIR / f"{scen_name}.json")
+            s.runtime = "docker"
+            s.rate_tps = 100.0
+            s.duration_seconds = 60
+            s.warmup_seconds = 10
+            s.drain_timeout_seconds = 30
+            s.variants = {"measure-only": vc}
+            run_id = f"E0a-{scen_name}-r{rep}"
+            m, sm = run_resumable(
+                run_id=run_id,
+                experiment="E0a",
+                scenario=s,
+                variant="measure-only",
+                variant_config=vc,
+                repetition=rep,
+                queue_index=q_idx,
+                require_resource_vectors=True,
+                extra_manifest={"split": "holdout" if is_holdout else "train"},
+            )
+            results.append((m, sm))
+            if m["status"] == "valid":
+                if is_holdout:
+                    holdout_dirs.append(RUNS_ROOT / run_id)
+                else:
+                    train_dirs.append(RUNS_ROOT / run_id)
+            else:
+                all_ok = False
+
+    cal_dir = RUNS_ROOT / "calibration"
+    notes = []
+    if train_dirs:
+        cmd = [
+            sys.executable,
+            str(BENCH_DIR / "calibrate_alpha.py"),
+            "--train",
+            *[str(p) for p in train_dirs],
+            "--out-dir",
+            str(cal_dir),
+            "--name",
+            "alpha_ccd1.json",
+            "--target",
+            "import_p95",
+        ]
+        if holdout_dirs:
+            cmd += ["--holdout", *[str(p) for p in holdout_dirs]]
+        subprocess.run(cmd, check=True)
+        alpha_json = json.loads((cal_dir / "alpha_ccd1.json").read_text())
+        notes.append(f"alpha_ccd1.json written: {cal_dir / 'alpha_ccd1.json'}")
+        notes.append(f"Train fit: {alpha_json.get('train')}")
+        notes.append(f"Holdout fit: {alpha_json.get('holdout')}")
+
+    _write_stage_md("E0_a", results, extra_notes=notes)
+    return all_ok, results
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
         "--stage",
-        choices=["gas_probe", "smoke", "E11", "gate_g1"],
+        choices=["gas_probe", "smoke", "E11", "gate_g1", "E0_a"],
         required=True,
     )
     args = parser.parse_args()
@@ -355,6 +428,9 @@ def main() -> None:
         )
         LOG.info("Gate G1 summary: smoke=%s, E11=%s", ok_smoke, ok_e11)
         sys.exit(0 if (ok_smoke and ok_e11) else 1)
+    elif args.stage == "E0_a":
+        ok, _ = run_e0_a()
+        sys.exit(0 if ok else 1)
 
 
 if __name__ == "__main__":
