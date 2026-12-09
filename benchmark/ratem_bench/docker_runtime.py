@@ -144,8 +144,9 @@ def start_nodes(network) -> None:
             "--color-enabled=false",
             "--static-nodes-file=/data/static-nodes.json",
             *scenario.besu_args,
-            *network.extra_args,
+            *network.node_extra_args(node, in_docker=True),
         ]
+        node.cli_args = list(besu_args)
         docker(
             "run", "-d",
             "--name", node.container,

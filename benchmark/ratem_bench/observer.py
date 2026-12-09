@@ -24,6 +24,7 @@ class BlockRecord:
     base_fee: int
     miner: str
     round: int
+    block_hash: str = ""
     failed_txs: int = 0
     # node index -> wall clock time the node reported this block as its head
     seen_by: dict[int, float] = field(default_factory=dict)
@@ -119,6 +120,7 @@ class ChainObserver:
             base_fee=int(block.get("baseFeePerGas", "0x0"), 16),
             miner=block["miner"],
             round=qbft_round(block["extraData"]),
+            block_hash=block.get("hash", "").lower(),
         )
         for tx_hash in block["transactions"]:
             self.tx_inclusion[tx_hash.lower()] = number

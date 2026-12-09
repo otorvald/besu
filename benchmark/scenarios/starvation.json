@@ -1,15 +1,18 @@
 {
   "name": "starvation",
-  "description": "Low fee heavy writers against a flood of high fee transfers: checks that the aging factor prevents starvation of heavy transactions (see latency by type).",
+  "description": "P2 H5 scenario: 10% cheap transfers (1 gwei) competing with 90% expensive io_write(100) (10 gwei) above capacity.",
   "nodes": 4,
+  "block_period_seconds": 2,
+  "request_timeout_seconds": 4,
   "senders": 500,
-  "rate_tps": 400,
+  "rate_tps": 200,
   "duration_seconds": 90,
-  "warmup_seconds": 10,
-  "drain_timeout_seconds": 120,
+  "warmup_seconds": 15,
+  "drain_timeout_seconds": 30,
+  "runtime": "docker",
   "workload": [
-    {"type": "transfer", "weight": 85, "priority_fee_gwei": [8, 12]},
-    {"type": "io_write", "weight": 15, "size": 100, "priority_fee_gwei": [1, 1.5]}
+    {"type": "transfer", "weight": 10, "priority_fee_gwei": [1, 1]},
+    {"type": "io_write", "weight": 90, "size": 100, "priority_fee_gwei": [10, 10]}
   ],
   "variants": {
     "vanilla": [],

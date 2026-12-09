@@ -21,6 +21,7 @@ import org.hyperledger.besu.ethereum.blockcreation.txselection.ratem.RatemContex
 import org.hyperledger.besu.ethereum.blockcreation.txselection.ratem.RatemResourceTracer;
 import org.hyperledger.besu.ethereum.blockcreation.txselection.ratem.RatemSelectionResult;
 import org.hyperledger.besu.ethereum.core.ratem.RatemConfiguration;
+import org.hyperledger.besu.ethereum.core.ratem.RatemTimeModel;
 import org.hyperledger.besu.ethereum.core.ratem.ResourceVector;
 import org.hyperledger.besu.ethereum.eth.transactions.PendingTransaction;
 import org.hyperledger.besu.ethereum.eth.transactions.ratem.TransactionResourceEstimator;
@@ -34,30 +35,42 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 /**
- * RATEM selector that enforces the multidimensional resource budget of the block (CPU, I/O read,
- * I/O write, memory). The working state is the cumulative resource vector of the selected
- * transactions, as measured by {@link RatemResourceTracer} during their execution.
+ * RATEM selector that enforces either the multidimensional resource budget of the block (CPU, I/O
+ * read, I/O write, memory) or the calibrated execution-time budget ({@code ratem-cal}), or runs in
+ * passive measure-only mode ({@code --Xratem-measure-only}). The working state tracks both the
+ * cumulative measured resource vector and cumulative estimated execution time in nanoseconds.
  *
  * <p>Before the execution, the best known estimate (the profile learned from previous executions of
- * the same method, or the static estimate) is used to skip the transactions that cannot fit,
- * without paying for their execution. After the execution, the measured resources are learned and
- * checked against the remaining budget, so the budget is a hard limit even when the estimate is
- * wrong.
+ * the same method, or the static estimate) is used to skip transactions that cannot fit without
+ * paying for their execution. After execution, the measured resources are learned and checked
+ * against the remaining budget, so the budget is a hard limit even when the estimate is wrong.
  *
  * <p>A transaction that does not fit the remaining budget is deferred, not removed nor penalized,
- * and the selection continues with the next candidates, until not even a simple transfer fits or
- * the max number of consecutive deferred transactions is reached. A transaction that exceeds the
- * whole block budget is only allowed as the first one of the block, so it cannot starve forever.
+ * and selection continues with the next candidates until not even a simple transfer fits or the max
+ * number of consecutive deferred transactions is reached. A transaction that exceeds the whole
+ * block budget is only allowed as the first one of the block, so it cannot starve forever.
  */
 public class RatemResourceBudgetTransactionSelector
-    extends AbstractStatefulTransactionSelector<ResourceVector> {
+    extends AbstractStatefulTransactionSelector<RatemResourceBudgetTransactionSelector.BudgetState> {
   private static final Logger LOG =
       LoggerFactory.getLogger(RatemResourceBudgetTransactionSelector.class);
+
+  /** Immutable cumulative block usage tracked across transaction rollbacks. */
+  public record BudgetState(ResourceVector used, double usedTimeNs) {
+    /** Empty initial block state. */
+    public static final BudgetState ZERO = new BudgetState(ResourceVector.ZERO, 0.0);
+
+    boolean isEmpty() {
+      return used.equals(ResourceVector.ZERO);
+    }
+  }
 
   private final RatemContext ratemContext;
   private final RatemResourceTracer resourceTracer;
   private final RatemConfiguration configuration;
   private final ResourceVector budget;
+  private final Optional<RatemTimeModel> timeModel;
+  private final boolean measureOnly;
   private final long selectionStartMillis;
   private int consecutiveDeferred = 0;
   private int totalDeferred = 0;
@@ -68,25 +81,31 @@ public class RatemResourceBudgetTransactionSelector
       final RatemContext ratemContext,
       final RatemResourceTracer resourceTracer,
       final long selectionStartMillis) {
-    super(context, selectorsStateManager, ResourceVector.ZERO, vector -> vector);
+    super(context, selectorsStateManager, BudgetState.ZERO, state -> state);
     this.ratemContext = ratemContext;
     this.resourceTracer = resourceTracer;
     this.configuration = ratemContext.configuration();
     this.budget = configuration.blockBudget();
+    this.timeModel = configuration.timeModel();
+    this.measureOnly = configuration.measureOnly();
     this.selectionStartMillis = selectionStartMillis;
   }
 
   @Override
   public TransactionSelectionResult evaluateTransactionPreProcessing(
       final TransactionEvaluationContext evaluationContext) {
-    final ResourceVector used = getWorkingState();
-    final ResourceVector txResources = estimateOf(evaluationContext);
-
-    if (used.canFit(txResources, budget)) {
+    if (measureOnly) {
       return TransactionSelectionResult.SELECTED;
     }
 
-    if (used.equals(ResourceVector.ZERO)) {
+    final BudgetState state = getWorkingState();
+    final ResourceVector txResources = estimateOf(evaluationContext);
+
+    if (canFit(state, txResources)) {
+      return TransactionSelectionResult.SELECTED;
+    }
+
+    if (state.isEmpty()) {
       LOG.atDebug()
           .setMessage("Transaction {} with resources {} exceeds the whole block budget {}")
           .addArgument(evaluationContext.getPendingTransaction()::toTraceLog)
@@ -96,33 +115,45 @@ public class RatemResourceBudgetTransactionSelector
       return TransactionSelectionResult.SELECTED;
     }
 
-    return defer(evaluationContext, txResources, used);
+    return defer(evaluationContext, txResources, state);
   }
 
   @Override
   public TransactionSelectionResult evaluateTransactionPostProcessing(
       final TransactionEvaluationContext evaluationContext,
       final TransactionProcessingResult processingResult) {
-    final ResourceVector used = getWorkingState();
+    final BudgetState state = getWorkingState();
     final Optional<ResourceVector> measured =
         resourceTracer.measuredResources(evaluationContext.getTransaction());
-    measured.ifPresent(
-        resources -> ratemContext.profiles().learn(evaluationContext.getTransaction(), resources));
+    if (!measureOnly) {
+      measured.ifPresent(
+          resources -> ratemContext.profiles().learn(evaluationContext.getTransaction(), resources));
+    }
     // without a trace (e.g. execution not done by the EVM) fall back to the estimate
     final ResourceVector txResources = measured.orElseGet(() -> estimateOf(evaluationContext));
+    final double txTimeNs =
+        timeModel.map(model -> model.estimateTxTimeNs(txResources)).orElse(0.0);
 
-    if (!used.canFit(txResources, budget) && !used.equals(ResourceVector.ZERO)) {
+    if (!measureOnly && !canFit(state, txResources) && !state.isEmpty()) {
       // the estimate was too optimistic: the tx is rolled back and stays in the pool
-      return defer(evaluationContext, txResources, used);
+      return defer(evaluationContext, txResources, state);
     }
-    setWorkingState(used.add(txResources));
+    setWorkingState(new BudgetState(state.used().add(txResources), state.usedTimeNs() + txTimeNs));
     return TransactionSelectionResult.SELECTED;
+  }
+
+  private boolean canFit(final BudgetState state, final ResourceVector txResources) {
+    if (timeModel.isPresent()) {
+      final RatemTimeModel model = timeModel.get();
+      return state.usedTimeNs() + model.estimateTxTimeNs(txResources) <= model.timeBudgetNs();
+    }
+    return state.used().canFit(txResources, budget);
   }
 
   private TransactionSelectionResult defer(
       final TransactionEvaluationContext evaluationContext,
       final ResourceVector txResources,
-      final ResourceVector used) {
+      final BudgetState state) {
     consecutiveDeferred++;
     totalDeferred++;
     ratemContext.metrics().incrementDeferred();
@@ -132,10 +163,10 @@ public class RatemResourceBudgetTransactionSelector
             "Transaction {} deferred, resources {} do not fit the remaining block budget, used {}")
         .addArgument(evaluationContext.getPendingTransaction()::toTraceLog)
         .addArgument(txResources)
-        .addArgument(() -> used.toUtilizationString(budget))
+        .addArgument(() -> state.used().toUtilizationString(budget))
         .log();
 
-    if (!used.canFit(TransactionResourceEstimator.SIMPLE_TRANSFER, budget)) {
+    if (!canFit(state, TransactionResourceEstimator.SIMPLE_TRANSFER)) {
       return RatemSelectionResult.BLOCK_RESOURCES_FULL;
     }
     if (consecutiveDeferred >= configuration.maxSkippedTransactions()) {
@@ -148,6 +179,9 @@ public class RatemResourceBudgetTransactionSelector
   public void onTransactionSelected(
       final TransactionEvaluationContext evaluationContext,
       final TransactionProcessingResult processingResult) {
+    if (measureOnly) {
+      return;
+    }
     consecutiveDeferred = 0;
     final double agingMultiplier =
         RatemCandidateOrdering.agingMultiplier(
@@ -165,7 +199,17 @@ public class RatemResourceBudgetTransactionSelector
    * @return the cumulative resource vector of the block
    */
   public ResourceVector getUsedResources() {
-    return getWorkingState();
+    return getWorkingState().used();
+  }
+
+  /**
+   * Returns the cumulative estimated execution time of selected transactions in milliseconds
+   * (non-zero in {@code ratem-cal} mode).
+   *
+   * @return estimated block execution time in milliseconds
+   */
+  public double getEstimatedTimeMs() {
+    return getWorkingState().usedTimeNs() / 1_000_000.0;
   }
 
   /**

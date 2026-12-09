@@ -22,6 +22,52 @@ class WorkloadItem:
 
 
 @dataclass
+class WorkloadPhase:
+    name: str
+    duration_seconds: float
+    workload: list[WorkloadItem] = field(default_factory=list)
+
+    def __post_init__(self):
+        self.workload = [
+            item if isinstance(item, WorkloadItem) else WorkloadItem(**item)
+            for item in self.workload
+        ]
+        if not self.workload:
+            raise ValueError(f"Phase {self.name!r} must define at least one workload item")
+
+
+@dataclass
+class VariantConfig:
+    """Variant configuration: Besu CLI args, optional per-variant genesis gas limit,
+    per-node extra CLI args (for heterogeneous networks like E11), and optional RATEM alpha JSON."""
+
+    args: list[str] = field(default_factory=list)
+    gas_limit: str | None = None
+    per_node_args: dict[str, list[str]] = field(default_factory=dict)
+    alpha_file: str | None = None
+
+    @staticmethod
+    def parse(raw) -> "VariantConfig":
+        if isinstance(raw, VariantConfig):
+            return raw
+        if isinstance(raw, list):
+            return VariantConfig(args=list(raw))
+        if isinstance(raw, dict):
+            return VariantConfig(
+                args=list(raw.get("args", [])),
+                gas_limit=raw.get("gas_limit"),
+                per_node_args={
+                    str(k): list(v) for k, v in raw.get("per_node_args", {}).items()
+                },
+                alpha_file=raw.get("alpha_file"),
+            )
+        raise TypeError(f"Unsupported variant spec: {type(raw)}")
+
+    def args_for_node(self, node_index: int) -> list[str]:
+        return [*self.args, *self.per_node_args.get(str(node_index), [])]
+
+
+@dataclass
 class NodeResources:
     """Resource limits of a node container (docker runtime only). 0 means unlimited."""
 
@@ -45,6 +91,8 @@ class DockerSettings:
     # Ryzen 9950X3D (cores 8-15), the first CCD (with 3D V-Cache) is left to the load generator
     node_core_pool: str = "8-15"
     harness_cores: str = "0-3"
+    netem_delay_ms: int = 0
+    netem_jitter_ms: int = 0
 
 
 def parse_cpu_list(spec: str) -> list[int]:
@@ -92,27 +140,48 @@ class Scenario:
         default_factory=lambda: {"default": NodeResources()}
     )
     workload: list[WorkloadItem] = field(default_factory=list)
-    # variant name -> extra Besu CLI args, every variant runs on a fresh network
-    variants: dict[str, list[str]] = field(
-        default_factory=lambda: {"vanilla": [], "ratem": ["--Xratem-enabled"]}
+    # Optional multi-phase workload (e.g. phased_mix); if set, overrides single-phase `workload`
+    phases: list[WorkloadPhase] = field(default_factory=list)
+    # variant name -> VariantConfig (or plain list of extra Besu CLI args)
+    variants: dict[str, VariantConfig] = field(
+        default_factory=lambda: {
+            "vanilla": VariantConfig(),
+            "ratem": VariantConfig(args=["--Xratem-enabled"]),
+        }
     )
 
     @staticmethod
     def load(path: Path) -> "Scenario":
         raw = json.loads(Path(path).read_text())
         raw["workload"] = [WorkloadItem(**item) for item in raw.get("workload", [])]
+        raw["phases"] = [WorkloadPhase(**p) for p in raw.get("phases", [])]
         raw["docker"] = DockerSettings(**raw.get("docker", {}))
         raw["node_resources"] = {
             key: NodeResources(**value)
             for key, value in raw.get("node_resources", {"default": {}}).items()
         }
         raw["node_resources"].setdefault("default", NodeResources())
+        if "variants" in raw:
+            raw["variants"] = {
+                name: VariantConfig.parse(spec) for name, spec in raw["variants"].items()
+            }
         scenario = Scenario(**raw)
         if scenario.runtime not in ("process", "docker"):
             raise ValueError(f"Unknown runtime {scenario.runtime}")
-        if not scenario.workload:
-            raise ValueError("The scenario must define at least one workload item")
+        if not scenario.workload and not scenario.phases:
+            raise ValueError("The scenario must define workload or phases")
         return scenario
+
+    def all_workload_items(self) -> list[WorkloadItem]:
+        if self.phases:
+            return [item for phase in self.phases for item in phase.workload]
+        return list(self.workload)
+
+    def variant_config(self, name: str) -> VariantConfig:
+        return VariantConfig.parse(self.variants[name])
+
+    def gas_limit_of(self, variant: str) -> str:
+        return self.variant_config(variant).gas_limit or self.gas_limit
 
     def resources_of(self, node_index: int) -> NodeResources:
         return self.node_resources.get(str(node_index), self.node_resources["default"])

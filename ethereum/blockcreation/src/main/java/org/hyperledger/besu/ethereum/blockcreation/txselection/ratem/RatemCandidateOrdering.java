@@ -119,7 +119,11 @@ public final class RatemCandidateOrdering {
                 .getEffectivePriorityFeePerGas(baseFee)
                 .toBigInteger()
                 .doubleValue());
-    final double resourceWeight = resources.normalizedWeight(configuration.blockBudget());
+    final double resourceWeight =
+        configuration
+            .timeModel()
+            .map(model -> model.normalizedWeight(resources))
+            .orElseGet(() -> resources.normalizedWeight(configuration.blockBudget()));
     return priorityFee
         / (1.0 + resourceWeight)
         * agingMultiplier(pendingTransaction.getAddedAt(), nowMillis, configuration);

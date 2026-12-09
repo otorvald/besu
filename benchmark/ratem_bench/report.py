@@ -27,6 +27,10 @@ KEY_METRICS = [
     ("consensus.round_change_log_events", "Round change log events", "", "lower"),
     ("consensus.propagation_lag_p95", "Head propagation lag p95", "s", "lower"),
     ("consensus.propagation_lag_max", "Head propagation lag max", "s", "lower"),
+    ("execution.import_ms_p95", "Validator import time p95", "ms", "lower"),
+    ("execution.import_ms_max", "Validator import time max", "ms", "lower"),
+    ("execution.validate_ms_p95", "Validator validate time p95", "ms", "lower"),
+    ("execution.selection_ms_mean", "Leader selection time mean", "ms", "lower"),
     ("blocks.txs_per_block_mean", "Txs per block mean", "", "higher"),
     ("blocks.txs_per_block_max", "Txs per block max", "", ""),
     ("blocks.failed_txs", "Failed (reverted) txs", "", "lower"),
@@ -77,7 +81,8 @@ def compute_summary(
     block_by_number = {b.number: b for b in blocks}
 
     accepted = [r for r in run.submits if r.error is None]
-    latencies, latencies_by_type, included = [], {}, 0
+    horizon = run.load_end + scenario.drain_timeout_seconds
+    latencies, latencies_by_type, included, included_within_horizon = [], {}, 0, 0
     last_inclusion = run.load_end
     for record in accepted:
         number = run.observer.tx_inclusion.get(record.hash.lower())
@@ -85,11 +90,20 @@ def compute_summary(
             continue
         included += 1
         inclusion_time = block_by_number[number].observed_at
+        if inclusion_time <= horizon:
+            included_within_horizon += 1
         last_inclusion = max(last_inclusion, inclusion_time)
         if window_start <= record.submitted_at <= window_end:
             latency = max(0.0, inclusion_time - record.submitted_at)
             latencies.append(latency)
             latencies_by_type.setdefault(record.type, []).append(latency)
+
+    drain_censored = included_within_horizon < len(accepted)
+    drain_seconds = (
+        scenario.drain_timeout_seconds
+        if drain_censored
+        else max(0.0, min(last_inclusion, horizon) - run.load_end)
+    )
 
     window_blocks = [b for b in blocks if window_start <= b.observed_at <= window_end]
     load_blocks = [b for b in blocks if b.observed_at >= run.load_start]
@@ -115,10 +129,14 @@ def compute_summary(
             backlog_by_time.get(bucket, 0), sample.local + sample.remote
         )
 
+    vc = scenario.variant_config(variant)
     summary = {
         "scenario": scenario.name,
         "variant": variant,
-        "extra_args": scenario.variants[variant],
+        "extra_args": vc.args,
+        "gas_limit": vc.gas_limit or scenario.gas_limit,
+        "per_node_args": vc.per_node_args,
+        "alpha_file": vc.alpha_file,
         "window_seconds": window,
         "throughput": {
             "offered_tps": len(run.submits) / max(run.load_end - run.load_start, 1e-9),
@@ -126,11 +144,14 @@ def compute_summary(
             "accepted": len(accepted),
             "submit_errors": errors,
             "included": included,
-            "inclusion_rate": 100.0 * included / max(len(accepted), 1),
-            "pending_at_end": len(accepted) - included,
+            "included_within_horizon": included_within_horizon,
+            "inclusion_horizon_seconds": scenario.drain_timeout_seconds,
+            "inclusion_rate": 100.0 * included_within_horizon / max(len(accepted), 1),
+            "pending_at_end": len(accepted) - included_within_horizon,
             "confirmed_tps": sum(b.tx_count for b in window_blocks) / window,
             "mgas_per_second": sum(b.gas_used for b in window_blocks) / window / 1e6,
-            "drain_seconds": last_inclusion - run.load_end,
+            "drain_seconds": drain_seconds,
+            "drain_censored": drain_censored,
         },
         "latency": describe(latencies),
         "latency_by_type": {t: describe(v) for t, v in sorted(latencies_by_type.items())},
@@ -167,9 +188,51 @@ def compute_summary(
             "backlog_mean": statistics.fmean(backlog_by_time.values()) if backlog_by_time else 0,
         },
         "resources": _resources_summary(run, window_start, window_end),
+        "execution": _execution_summary(run, load_blocks),
         "ratem": _ratem_summary(run),
     }
     return summary
+
+
+def _execution_summary(run, load_blocks) -> dict:
+    log_metrics = getattr(run, "log_metrics", None) or {}
+    if not log_metrics:
+        return {}
+    import_times: list[float] = []
+    validate_times: list[float] = []
+    selection_times: list[float] = []
+    invalid_events = sum(m.invalid_block_events for m in log_metrics.values())
+    for b in load_blocks:
+        bh = getattr(b, "block_hash", "")
+        for node_idx, m in log_metrics.items():
+            sel = m.selections.get(b.number)
+            if sel is not None and sel.duration_ms is not None:
+                selection_times.append(sel.duration_ms)
+            imp = m.imports.get((b.number, bh)) if bh else None
+            if imp is None:
+                imp = m.imports_by_num.get(b.number)
+            if imp is not None:
+                import_times.append(imp.duration_ms)
+            val = m.validations.get((b.number, bh)) if bh else None
+            if val is None:
+                val = m.validations_by_num.get(b.number)
+            if val is not None:
+                validate_times.append(val.duration_ms)
+    return {
+        "import_ms_count": len(import_times),
+        "import_ms_p50": percentile(import_times, 50),
+        "import_ms_p95": percentile(import_times, 95),
+        "import_ms_max": max(import_times) if import_times else None,
+        "validate_ms_count": len(validate_times),
+        "validate_ms_p50": percentile(validate_times, 50),
+        "validate_ms_p95": percentile(validate_times, 95),
+        "validate_ms_max": max(validate_times) if validate_times else None,
+        "selection_ms_count": len(selection_times),
+        "selection_ms_mean": statistics.fmean(selection_times) if selection_times else None,
+        "selection_ms_p95": percentile(selection_times, 95),
+        "selection_ms_max": max(selection_times) if selection_times else None,
+        "invalid_block_events": invalid_events,
+    }
 
 
 def _resources_summary(run, window_start: float, window_end: float) -> dict:
@@ -216,33 +279,144 @@ def _ratem_summary(run) -> dict:
     }
 
 
-def write_raw(out_dir: Path, run) -> None:
+def write_raw(out_dir: Path, run, nodes: int | None = None) -> None:
     out_dir.mkdir(parents=True, exist_ok=True)
+    log_metrics = getattr(run, "log_metrics", None) or {}
+    node_ids = sorted(log_metrics.keys()) if log_metrics else (
+        list(range(1, nodes + 1)) if nodes else [1]
+    )
     with open(out_dir / "txs.csv", "w", newline="") as f:
         writer = csv.writer(f)
         writer.writerow(
-            ["index", "type", "hash", "node", "submitted_at", "acked_at", "error", "block", "included_at"]
+            [
+                "index",
+                "type",
+                "phase",
+                "sender",
+                "priority_fee",
+                "hash",
+                "node",
+                "submitted_at",
+                "acked_at",
+                "error",
+                "block",
+                "included_at",
+                "latency_s",
+            ]
         )
         for r in sorted(run.submits, key=lambda r: r.index):
             number = run.observer.tx_inclusion.get(r.hash.lower())
             block = run.observer.blocks.get(number) if number is not None else None
+            latency = (
+                max(0.0, block.observed_at - r.submitted_at)
+                if block is not None and r.error is None
+                else None
+            )
             writer.writerow(
-                [r.index, r.type, r.hash, r.node, f"{r.submitted_at:.4f}", f"{r.acked_at:.4f}",
-                 r.error or "", number if number is not None else "",
-                 f"{block.observed_at:.4f}" if block else ""]
+                [
+                    r.index,
+                    r.type,
+                    getattr(r, "phase", ""),
+                    getattr(r, "sender", ""),
+                    getattr(r, "priority_fee", 0),
+                    r.hash,
+                    r.node,
+                    f"{r.submitted_at:.4f}",
+                    f"{r.acked_at:.4f}",
+                    r.error or "",
+                    number if number is not None else "",
+                    f"{block.observed_at:.4f}" if block else "",
+                    f"{latency:.4f}" if latency is not None else "",
+                ]
             )
     with open(out_dir / "blocks.csv", "w", newline="") as f:
         writer = csv.writer(f)
         writer.writerow(
-            ["number", "timestamp", "observed_at", "tx_count", "gas_used", "size", "base_fee",
-             "miner", "round", "failed_txs", "propagation_lag"]
+            [
+                "number",
+                "node",
+                "is_proposer",
+                "block_hash",
+                "timestamp",
+                "observed_at",
+                "seen_at",
+                "propagation_lag",
+                "tx_count",
+                "gas_used",
+                "gas_limit",
+                "size",
+                "base_fee",
+                "miner",
+                "round",
+                "failed_txs",
+                "selection_ms",
+                "validate_ms",
+                "import_ms",
+                "deferred_txs",
+                "estimated_time_ms",
+                "cpu_cost",
+                "io_read_cost",
+                "io_write_cost",
+                "memory_cost",
+            ]
         )
         for b in sorted(run.observer.blocks.values(), key=lambda b: b.number):
             lag = max(b.seen_by.values()) - min(b.seen_by.values()) if b.seen_by else ""
-            writer.writerow(
-                [b.number, b.timestamp, f"{b.observed_at:.4f}", b.tx_count, b.gas_used, b.size,
-                 b.base_fee, b.miner, b.round, b.failed_txs, f"{lag:.4f}" if lag != "" else ""]
-            )
+            bh = getattr(b, "block_hash", "")
+            # Find proposer selection entry for this block (if any node logged it)
+            proposer_sel = None
+            for nid in node_ids:
+                m = log_metrics.get(nid)
+                if m and b.number in m.selections:
+                    proposer_sel = m.selections[b.number]
+                    break
+            for nid in node_ids:
+                m = log_metrics.get(nid)
+                sel = m.selections.get(b.number) if m else None
+                imp = (
+                    (m.imports.get((b.number, bh)) if bh else None) or m.imports_by_num.get(b.number)
+                    if m
+                    else None
+                )
+                val = (
+                    (m.validations.get((b.number, bh)) if bh else None)
+                    or m.validations_by_num.get(b.number)
+                    if m
+                    else None
+                )
+                seen_at = b.seen_by.get(nid)
+                rv_src = sel or proposer_sel
+                writer.writerow(
+                    [
+                        b.number,
+                        nid,
+                        1 if sel is not None else 0,
+                        bh,
+                        b.timestamp,
+                        f"{b.observed_at:.4f}",
+                        f"{seen_at:.4f}" if seen_at is not None else "",
+                        f"{lag:.4f}" if lag != "" else "",
+                        b.tx_count,
+                        b.gas_used,
+                        b.gas_limit,
+                        b.size,
+                        b.base_fee,
+                        b.miner,
+                        b.round,
+                        b.failed_txs,
+                        f"{sel.duration_ms:.3f}" if sel and sel.duration_ms is not None else "",
+                        f"{val.duration_ms:.3f}" if val is not None else "",
+                        f"{imp.duration_ms:.3f}" if imp is not None else "",
+                        sel.deferred if sel and sel.deferred is not None else "",
+                        f"{sel.estimated_time_ms:.3f}"
+                        if sel and sel.estimated_time_ms is not None
+                        else "",
+                        rv_src.cpu_cost if rv_src and rv_src.cpu_cost is not None else "",
+                        rv_src.io_read_cost if rv_src and rv_src.io_read_cost is not None else "",
+                        rv_src.io_write_cost if rv_src and rv_src.io_write_cost is not None else "",
+                        rv_src.memory_cost if rv_src and rv_src.memory_cost is not None else "",
+                    ]
+                )
     with open(out_dir / "resources.csv", "w", newline="") as f:
         writer = csv.writer(f)
         writer.writerow(["at", "node", "cpu_percent", "rss_bytes", "read_bytes", "write_bytes"])
@@ -280,9 +454,13 @@ def comparison_markdown(scenario: Scenario, summaries: dict[str, list[dict]]) ->
         f"- Offered load: {scenario.rate_tps} tx/s for {scenario.duration_seconds}s "
         f"(warm-up {scenario.warmup_seconds}s excluded), {scenario.senders} senders",
         "- Workload: "
-        + ", ".join(
-            f"{w.type}{f'({w.size})' if w.size else ''} {w.weight}% fee {w.priority_fee_gwei[0]}-{w.priority_fee_gwei[1]} gwei"
-            for w in scenario.workload
+        + (
+            " -> ".join(f"{p.name} ({p.duration_seconds}s)" for p in scenario.phases)
+            if scenario.phases
+            else ", ".join(
+                f"{w.type}{f'({w.size})' if w.size else ''} {w.weight}% fee {w.priority_fee_gwei[0]}-{w.priority_fee_gwei[1]} gwei"
+                for w in scenario.workload
+            )
         ),
         "- Repetitions: " + ", ".join(f"{v}={len(s)}" for v, s in summaries.items()),
         "- Runtime: " + _runtime_description(scenario),

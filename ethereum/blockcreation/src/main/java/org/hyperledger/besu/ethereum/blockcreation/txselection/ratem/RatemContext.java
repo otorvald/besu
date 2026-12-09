@@ -58,8 +58,9 @@ public record RatemContext(
       final RatemMetrics metrics,
       final Clock clock,
       final RatemResourceProfiles profiles) {
-    if (!configuration.enabled()) {
-      throw new IllegalArgumentException("RATEM context requires an enabled configuration");
+    if (!configuration.isActive()) {
+      throw new IllegalArgumentException(
+          "RATEM context requires an enabled or measure-only configuration");
     }
     this.configuration = configuration;
     this.metrics = metrics;

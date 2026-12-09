@@ -472,14 +472,24 @@ public class QbftBesuControllerBuilder extends BesuControllerBuilder {
 
   private Optional<RatemContext> createRatemContext(final MiningConfiguration miningConfiguration) {
     final RatemConfiguration ratemConfiguration = miningConfiguration.getRatemConfiguration();
-    if (!ratemConfiguration.enabled()) {
+    if (!ratemConfiguration.isActive()) {
       return Optional.empty();
     }
-    LOG.info(
-        "RATEM resource-aware transaction selection enabled, block budget {}, aging factor {}, max skipped txs {}",
-        ratemConfiguration.blockBudget(),
-        ratemConfiguration.agingFactorAlpha(),
-        ratemConfiguration.maxSkippedTransactions());
+    if (ratemConfiguration.measureOnly()) {
+      LOG.info("RATEM measure-only mode enabled (passive resource tracing without budget)");
+    } else if (ratemConfiguration.isCalibratedTimeMode()) {
+      LOG.info(
+          "RATEM calibrated time-budget selection enabled, {}, aging factor {}, max skipped txs {}",
+          ratemConfiguration.timeModel().get().toSummaryString(),
+          ratemConfiguration.agingFactorAlpha(),
+          ratemConfiguration.maxSkippedTransactions());
+    } else {
+      LOG.info(
+          "RATEM resource-aware transaction selection enabled, block budget {}, aging factor {}, max skipped txs {}",
+          ratemConfiguration.blockBudget(),
+          ratemConfiguration.agingFactorAlpha(),
+          ratemConfiguration.maxSkippedTransactions());
+    }
     return Optional.of(
         new RatemContext(ratemConfiguration, new RatemMetrics(metricsSystem), clock));
   }

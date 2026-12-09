@@ -42,6 +42,7 @@ import org.hyperledger.besu.ethereum.core.MiningConfiguration;
 import org.hyperledger.besu.ethereum.core.ProcessableBlockHeader;
 import org.hyperledger.besu.ethereum.core.Transaction;
 import org.hyperledger.besu.ethereum.core.ratem.RatemConfiguration;
+import org.hyperledger.besu.ethereum.core.ratem.RatemTimeModel;
 import org.hyperledger.besu.ethereum.core.ratem.ResourceVector;
 import org.hyperledger.besu.ethereum.eth.manager.EthScheduler;
 import org.hyperledger.besu.ethereum.eth.transactions.PendingTransaction;
@@ -312,6 +313,90 @@ public class RatemTransactionSelectionTest {
     assertThat(results.getNotSelectedTransactions())
         .containsOnlyKeys(secondHeavy.getTransaction())
         .containsValue(RatemSelectionResult.BLOCK_RESOURCES_FULL);
+  }
+
+  @Test
+  public void calibratedTimeBudgetLimitsBlockByEstimatedExecutionTimeAndDefersHeavyTxs() {
+    final PendingTransaction heavy1 = pending(heavyTransaction(Wei.of(100)), NOW);
+    final PendingTransaction heavy2 = pending(heavyTransaction(Wei.of(90)), NOW);
+    final PendingTransaction transfer = pending(transfer(Wei.of(5)), NOW);
+
+    final long heavyWrites = heavy1.getResourceVector().ioWriteCost();
+    // 1 ms per write: one heavy tx takes heavyWrites ms; budget allows 1 heavy + transfer, not 2 heavy
+    final RatemTimeModel model =
+        new RatemTimeModel(0.0, 0.0, 1_000_000.0, 0.0, 0.0, heavyWrites + 5);
+    final RatemConfiguration config =
+        RatemConfiguration.calibrated(
+            RatemConfiguration.DEFAULT_BLOCK_BUDGET,
+            RatemConfiguration.DEFAULT_AGING_FACTOR_ALPHA,
+            RatemConfiguration.DEFAULT_MAX_SKIPPED_TRANSACTIONS,
+            model,
+            Optional.empty());
+    final RatemContext ratemContext =
+        new RatemContext(
+            config,
+            new RatemMetrics(new NoOpMetricsSystem()),
+            Clock.fixed(Instant.ofEpochMilli(NOW), ZoneOffset.UTC));
+
+    final TransactionSelectionResults results =
+        createSelector(List.of(heavy1, heavy2, transfer), Optional.of(ratemContext))
+            .buildTransactionListForBlock();
+
+    assertThat(results.getSelectedTransactions())
+        .containsExactlyInAnyOrder(heavy1.getTransaction(), transfer.getTransaction());
+    assertThat(results.getNotSelectedTransactions()).containsOnlyKeys(heavy2.getTransaction());
+    assertThat(results.getNotSelectedTransactions().get(heavy2.getTransaction()).discard())
+        .isFalse();
+  }
+
+  @Test
+  public void calibratedTimeBudgetAllowsOversizedTransactionOnlyWhenBlockIsEmpty() {
+    final PendingTransaction first = pending(heavyTransaction(Wei.of(11)), NOW);
+    final PendingTransaction second = pending(heavyTransaction(Wei.of(7)), NOW);
+    final long heavyWrites = first.getResourceVector().ioWriteCost();
+    final RatemTimeModel model =
+        new RatemTimeModel(0.0, 0.0, 1_000_000.0, 0.0, 0.0, Math.max(1, heavyWrites / 2));
+    final RatemConfiguration config =
+        RatemConfiguration.calibrated(
+            RatemConfiguration.DEFAULT_BLOCK_BUDGET,
+            RatemConfiguration.DEFAULT_AGING_FACTOR_ALPHA,
+            RatemConfiguration.DEFAULT_MAX_SKIPPED_TRANSACTIONS,
+            model,
+            Optional.empty());
+    final RatemContext ratemContext =
+        new RatemContext(
+            config,
+            new RatemMetrics(new NoOpMetricsSystem()),
+            Clock.fixed(Instant.ofEpochMilli(NOW), ZoneOffset.UTC));
+
+    final TransactionSelectionResults results =
+        createSelector(List.of(first, second), Optional.of(ratemContext))
+            .buildTransactionListForBlock();
+
+    assertThat(results.getSelectedTransactions()).containsExactly(first.getTransaction());
+    assertThat(results.getNotSelectedTransactions()).containsOnlyKeys(second.getTransaction());
+  }
+
+  @Test
+  public void measureOnlyModePreservesExactVanillaSelectionOrderAndIncludesAllCandidates() {
+    final PendingTransaction heavy = pending(heavyTransaction(Wei.of(100)), NOW);
+    final PendingTransaction transfer = pending(transfer(Wei.of(5)), NOW);
+    final List<PendingTransaction> candidates = List.of(heavy, transfer);
+
+    final TransactionSelectionResults vanilla =
+        createSelector(candidates, Optional.empty()).buildTransactionListForBlock();
+
+    final RatemContext measureOnlyContext =
+        new RatemContext(
+            RatemConfiguration.MEASURE_ONLY,
+            new RatemMetrics(new NoOpMetricsSystem()),
+            Clock.fixed(Instant.ofEpochMilli(NOW), ZoneOffset.UTC));
+    final TransactionSelectionResults measureOnly =
+        createSelector(candidates, Optional.of(measureOnlyContext)).buildTransactionListForBlock();
+
+    assertThat(measureOnly.getSelectedTransactions())
+        .containsExactlyElementsOf(vanilla.getSelectedTransactions());
+    assertThat(measureOnly.getNotSelectedTransactions()).isEmpty();
   }
 
   private TransactionSelectionResults selectWithRatem(

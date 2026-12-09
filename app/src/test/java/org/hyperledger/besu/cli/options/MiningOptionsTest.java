@@ -40,6 +40,7 @@ import org.hyperledger.besu.util.number.PositiveNumber;
 
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Duration;
 import java.util.OptionalLong;
@@ -47,6 +48,7 @@ import java.util.OptionalLong;
 import org.apache.tuweni.bytes.Bytes;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
+import org.junit.jupiter.api.io.TempDir;
 import org.mockito.ArgumentCaptor;
 import org.mockito.junit.jupiter.MockitoExtension;
 import picocli.CommandLine;
@@ -520,6 +522,75 @@ public class MiningOptionsTest extends AbstractCLIOptionsTest<MiningConfiguratio
         new CommandLine(options), mock(GenesisConfigOptions.class), true, true, mockLogger);
 
     verify(mockLogger, never()).warn(anyString(), any(), any());
+  }
+
+  @Test
+  public void ratemCalibratedModeRequiresAlphaFile() {
+    final MiningOptions options = MiningOptions.create();
+    final CommandLine cmd = new CommandLine(options);
+    cmd.parseArgs("--Xratem-enabled", "--Xratem-time-budget-ms=1600");
+
+    final GenesisConfigOptions qbftGenesis = mock(GenesisConfigOptions.class);
+    when(qbftGenesis.isQbft()).thenReturn(true);
+
+    org.assertj.core.api.Assertions.assertThatThrownBy(
+            () -> options.validate(cmd, qbftGenesis, false, false, mockLogger))
+        .isInstanceOf(CommandLine.ParameterException.class)
+        .hasMessageContaining("--Xratem-alpha-file");
+  }
+
+  @Test
+  public void ratemCalibratedModeLoadsAlphaFileAndDefaultBudget(@TempDir final Path tempDir)
+      throws IOException {
+    final Path alphaFile = tempDir.resolve("alpha.json");
+    Files.writeString(
+        alphaFile,
+        """
+        {
+          "alpha_cpu_ns_per_gas": 5.0,
+          "alpha_read_ns": 1000.0,
+          "alpha_write_ns": 50000.0,
+          "alpha_mem_ns_per_word": 1.0,
+          "intercept_ns_per_tx": 10000.0
+        }
+        """);
+
+    final MiningOptions options = MiningOptions.create();
+    options.setTransactionSelectionService(MiningConfiguration.newDefault().getTransactionSelectionService());
+    final CommandLine cmd = new CommandLine(options);
+    cmd.parseArgs("--Xratem-enabled", "--Xratem-alpha-file=" + alphaFile);
+
+    final GenesisConfigOptions qbftGenesis = mock(GenesisConfigOptions.class);
+    when(qbftGenesis.isQbft()).thenReturn(true);
+
+    options.validate(cmd, qbftGenesis, false, false, mockLogger);
+    final MiningConfiguration domain = options.toDomainObject();
+    assertThat(domain.getRatemConfiguration().isCalibratedTimeMode()).isTrue();
+    assertThat(domain.getRatemConfiguration().timeModel().get().timeBudgetMs()).isEqualTo(1600L);
+  }
+
+  @Test
+  public void ratemMeasureOnlyRequiresQbftAndCannotCombineWithEnabled() {
+    final MiningOptions nonQbft = MiningOptions.create();
+    final CommandLine nonQbftCmd = new CommandLine(nonQbft);
+    nonQbftCmd.parseArgs("--Xratem-measure-only");
+    final GenesisConfigOptions nonQbftGenesis = mock(GenesisConfigOptions.class);
+    when(nonQbftGenesis.isQbft()).thenReturn(false);
+
+    org.assertj.core.api.Assertions.assertThatThrownBy(
+            () -> nonQbft.validate(nonQbftCmd, nonQbftGenesis, false, false, mockLogger))
+        .isInstanceOf(CommandLine.ParameterException.class)
+        .hasMessageContaining("QBFT");
+
+    final MiningOptions both = MiningOptions.create();
+    final CommandLine bothCmd = new CommandLine(both);
+    bothCmd.parseArgs("--Xratem-enabled", "--Xratem-measure-only");
+    final GenesisConfigOptions qbftGenesis = mock(GenesisConfigOptions.class);
+
+    org.assertj.core.api.Assertions.assertThatThrownBy(
+            () -> both.validate(bothCmd, qbftGenesis, false, false, mockLogger))
+        .isInstanceOf(CommandLine.ParameterException.class)
+        .hasMessageContaining("cannot be used together");
   }
 
   @Override

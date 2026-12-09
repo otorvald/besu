@@ -1,0 +1,361 @@
+#!/usr/bin/env python3
+"""Stage-based resumable orchestrator for RATEM paper experiments (30-40 min batches).
+
+Every completed run is immediately recorded in benchmark/PAPER_RUNS/PROGRESS.md,
+and every completed stage writes benchmark/PAPER_RUNS/stages/<stage>.md.
+Valid runs are skipped automatically on resume; invalid runs are preserved with
+an `_invalid_tryN` suffix before retry.
+"""
+
+import argparse
+import copy
+import json
+import logging
+import shutil
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+from ratem_bench.config import Scenario, VariantConfig  # noqa: E402
+from ratem_bench.runner import execute_run  # noqa: E402
+
+LOG = logging.getLogger("paper_stage")
+BENCH_DIR = Path(__file__).resolve().parent
+REPO_ROOT = BENCH_DIR.parent
+BESU_BIN = REPO_ROOT / "build/install/besu/bin/besu"
+RUNS_ROOT = BENCH_DIR / "PAPER_RUNS"
+SCENARIOS_DIR = BENCH_DIR / "scenarios"
+PROGRESS_MD = RUNS_ROOT / "PROGRESS.md"
+STAGES_DIR = RUNS_ROOT / "stages"
+
+
+def _archive_if_invalid_or_incomplete(run_dir: Path) -> bool:
+    """Returns True if run_dir already has a valid manifest (should skip).
+    If incomplete or invalid, archives it under `<name>_invalid_tryN` and returns False."""
+    if not run_dir.exists():
+        return False
+    manifest_p = run_dir / "manifest.json"
+    if manifest_p.exists():
+        try:
+            m = json.loads(manifest_p.read_text())
+            if m.get("status") == "valid":
+                return True
+        except json.JSONDecodeError:
+            pass
+    # Archive instead of deleting (TZ §0.4)
+    attempt = 1
+    while (run_dir.parent / f"{run_dir.name}_invalid_try{attempt}").exists():
+        attempt += 1
+    target = run_dir.parent / f"{run_dir.name}_invalid_try{attempt}"
+    run_dir.rename(target)
+    LOG.info("Archived previous invalid/incomplete run %s -> %s", run_dir.name, target.name)
+    return False
+
+
+def _append_progress_row(manifest: dict, summary: dict) -> None:
+    PROGRESS_MD.parent.mkdir(parents=True, exist_ok=True)
+    if not PROGRESS_MD.exists():
+        PROGRESS_MD.write_text("# RATEM Paper Experiments — Журнал прогресу\n\n")
+    text = PROGRESS_MD.read_text()
+    marker = "## Таблиця виконаних прогонів (автоматичний лог)"
+    header = (
+        f"\n{marker}\n\n"
+        "| Час | Run ID | Експеримент | Варіант | Статус | Wall (s) | TPS | Late (%) | RC blk | Import p95 (ms) | Примітка |\n"
+        "|---|---|---|---|---|---|---|---|---|---|---|\n"
+    )
+    if marker not in text:
+        text = text.rstrip() + "\n" + header
+    ex = summary.get("execution") or {}
+    tp = summary.get("throughput") or {}
+    bl = summary.get("blocks") or {}
+    cs = summary.get("consensus") or {}
+    ts = time.strftime("%Y-%m-%d %H:%M")
+    wall = manifest.get("timing", {}).get("wall_seconds", 0.0)
+    tps = tp.get("confirmed_tps")
+    late = bl.get("late_blocks_pct")
+    rc = cs.get("round_change_blocks")
+    imp = ex.get("import_ms_p95")
+    note = "; ".join(manifest.get("invalid_reasons") or []) or "ok"
+    row = (
+        f"| {ts} | `{manifest['run_id']}` | {manifest['experiment']} | "
+        f"`{manifest['config']['variant']}` | **{manifest['status']}** | "
+        f"{wall:.1f} | {f'{tps:.1f}' if tps is not None else '–'} | "
+        f"{f'{late:.1f}' if late is not None else '–'} | "
+        f"{rc if rc is not None else '–'} | "
+        f"{f'{imp:.1f}' if imp is not None else '–'} | {note} |\n"
+    )
+    PROGRESS_MD.write_text(text + row)
+
+
+def _write_stage_md(stage_name: str, results: list[tuple[dict, dict]], extra_notes: list[str] | None = None) -> Path:
+    STAGES_DIR.mkdir(parents=True, exist_ok=True)
+    lines = [
+        f"# Stage `{stage_name}` Summary",
+        "",
+        f"- Generated: {time.strftime('%Y-%m-%d %H:%M:%S %z')}",
+        f"- Total runs in stage: {len(results)}",
+        f"- Valid: {sum(1 for m, _ in results if m['status'] == 'valid')}",
+        f"- Invalid: {sum(1 for m, _ in results if m['status'] != 'valid')}",
+        "",
+        "| Run ID | Variant | Status | Wall (s) | TPS | Late (%) | RC blk | Import p95 (ms) | Validate p95 (ms) | Sel mean (ms) | Inclusion (%) |",
+        "|---|---|---|---|---|---|---|---|---|---|---|",
+    ]
+    for m, s in results:
+        tp = s.get("throughput") or {}
+        bl = s.get("blocks") or {}
+        cs = s.get("consensus") or {}
+        ex = s.get("execution") or {}
+        lines.append(
+            f"| `{m['run_id']}` | `{m['config']['variant']}` | **{m['status']}** | "
+            f"{m['timing']['wall_seconds']:.1f} | "
+            f"{tp.get('confirmed_tps', 0.0):.1f} | "
+            f"{bl.get('late_blocks_pct', 0.0):.1f} | "
+            f"{cs.get('round_change_blocks', 0)} | "
+            f"{(ex.get('import_ms_p95') or 0.0):.1f} | "
+            f"{(ex.get('validate_ms_p95') or 0.0):.1f} | "
+            f"{(ex.get('selection_ms_mean') or 0.0):.1f} | "
+            f"{tp.get('inclusion_rate', 0.0):.1f} |"
+        )
+    if extra_notes:
+        lines += ["", "## Notes", ""] + [f"- {n}" for n in extra_notes]
+    out_path = STAGES_DIR / f"{stage_name}.md"
+    out_path.write_text("\n".join(lines) + "\n")
+    return out_path
+
+
+def run_resumable(
+    *,
+    run_id: str,
+    experiment: str,
+    scenario: Scenario,
+    variant: str,
+    variant_config: VariantConfig,
+    repetition: int,
+    queue_index: int,
+    require_resource_vectors: bool = False,
+    collect_llc: bool = False,
+    extra_manifest: dict | None = None,
+) -> tuple[dict, dict]:
+    run_dir = RUNS_ROOT / run_id
+    if _archive_if_invalid_or_incomplete(run_dir):
+        LOG.info("[%s] Already valid on disk — skipping (resume)", run_id)
+        return (
+            json.loads((run_dir / "manifest.json").read_text()),
+            json.loads((run_dir / "summary.json").read_text()),
+        )
+    manifest, summary = execute_run(
+        run_id=run_id,
+        experiment=experiment,
+        scenario=scenario,
+        variant=variant,
+        variant_config=variant_config,
+        repetition=repetition,
+        queue_index=queue_index,
+        runs_root=RUNS_ROOT,
+        repo_root=REPO_ROOT,
+        besu_bin=BESU_BIN,
+        use_snapshot=True,
+        collect_llc=collect_llc,
+        require_resource_vectors=require_resource_vectors,
+        extra_manifest=extra_manifest,
+    )
+    _append_progress_row(manifest, summary)
+    return manifest, summary
+
+
+def run_gas_probe() -> None:
+    """Measures exact eth_estimateGas of writeSlots(100) vs burnCpu(N) on a quick local node."""
+    from eth_abi import encode
+    from web3 import Web3
+    from web3.middleware import ExtraDataToPOAMiddleware
+    from ratem_bench.network import Network
+    from ratem_bench.workload import Accounts, SEL_BURN_CPU, SEL_WRITE_SLOTS, setup_contracts
+
+    s = Scenario.load(SCENARIOS_DIR / "smoke.json")
+    s.nodes = 1
+    s.runtime = "process"
+    s.senders = 2
+    accounts = Accounts.derive(s)
+    probe_dir = RUNS_ROOT / "_gas_probe"
+    net = Network(s, probe_dir, BESU_BIN, VariantConfig(), accounts.funding())
+    net.generate()
+    try:
+        net.start(timeout=60.0)
+        targets = setup_contracts(s, accounts, net.nodes[0].rpc_url)
+        w3 = Web3(Web3.HTTPProvider(net.nodes[0].rpc_url))
+        w3.middleware_onion.inject(ExtraDataToPOAMiddleware, layer=0)
+        sender = accounts.senders[0].address
+        io_gas = w3.eth.estimate_gas(
+            {"from": sender, "to": targets.load_target, "data": SEL_WRITE_SLOTS + encode(["uint256"], [100])}
+        )
+        print(f"writeSlots(100) gas = {io_gas}")
+        for n in (3000, 3250, 3300):
+            cg = w3.eth.estimate_gas(
+                {"from": sender, "to": targets.load_target, "data": SEL_BURN_CPU + encode(["uint256"], [n])}
+            )
+            print(f"burnCpu({n}) gas = {cg} (diff={cg - io_gas:+d})")
+    finally:
+        net.stop()
+        shutil.rmtree(probe_dir, ignore_errors=True)
+
+
+def run_smoke_suite() -> tuple[bool, list[tuple[dict, dict]]]:
+    """Runs smoke self-test across all 7 variant types in Docker runtime."""
+    base = Scenario.load(SCENARIOS_DIR / "smoke.json")
+    base.runtime = "docker"
+    dummy_alpha = RUNS_ROOT / "_smoke_alpha.json"
+    dummy_alpha.parent.mkdir(parents=True, exist_ok=True)
+    dummy_alpha.write_text(
+        json.dumps(
+            {
+                "alpha_cpu_ns_per_gas": 20.0,
+                "alpha_read_ns": 2000.0,
+                "alpha_write_ns": 100000.0,
+                "alpha_mem_ns_per_word": 1.0,
+                "intercept_ns_per_tx": 50000.0,
+            },
+            indent=2,
+        )
+    )
+
+    variants = {
+        "vanilla-unbounded": VariantConfig(args=[]),
+        "vanilla-gas-io": VariantConfig(args=[], gas_limit="0x3938700"),
+        "vanilla-timebound": VariantConfig(args=["--poa-block-txs-selection-max-time=30"]),
+        "measure-only": VariantConfig(args=["--Xratem-measure-only"]),
+        "ratem-4000": VariantConfig(args=["--Xratem-enabled"]),
+        "ratem-8000": VariantConfig(
+            args=["--Xratem-enabled", "--Xratem-max-io-write=8000", "--Xratem-max-io-read=30000"]
+        ),
+        "ratem-cal": VariantConfig(
+            args=["--Xratem-enabled", "--Xratem-time-budget-ms=1600"],
+            alpha_file=str(dummy_alpha),
+        ),
+    }
+
+    results = []
+    all_ok = True
+    for q_idx, (vname, vc) in enumerate(variants.items(), start=1):
+        s = copy.deepcopy(base)
+        s.variants = {vname: vc}
+        need_rv = vname in ("measure-only", "ratem-4000", "ratem-8000", "ratem-cal")
+        m, sm = run_resumable(
+            run_id=f"smoke-{vname}-r1",
+            experiment="smoke",
+            scenario=s,
+            variant=vname,
+            variant_config=vc,
+            repetition=1,
+            queue_index=q_idx,
+            require_resource_vectors=need_rv,
+        )
+        results.append((m, sm))
+        all_ok = all_ok and (m["status"] == "valid")
+        ex = sm.get("execution", {})
+        LOG.info(
+            "[SMOKE %s] status=%s wall=%.1fs tps=%.1f import_p95=%.1fms val_p95=%.1fms sel_mean=%.1fms",
+            vname,
+            m["status"],
+            m["timing"]["wall_seconds"],
+            sm.get("throughput", {}).get("confirmed_tps", 0.0),
+            ex.get("import_ms_p95") or 0.0,
+            ex.get("validate_ms_p95") or 0.0,
+            ex.get("selection_ms_mean") or 0.0,
+        )
+    _write_stage_md("smoke", results)
+    return all_ok, results
+
+
+def run_e11() -> tuple[bool, list[tuple[dict, dict]]]:
+    """Runs E11 compatibility test: 1 node ratem-8000 + 3 vanilla nodes, 2 reps (90s load)."""
+    base = Scenario.load(SCENARIOS_DIR / "io_heavy_mixed.json")
+    base.runtime = "docker"
+    base.rate_tps = 130.0
+    base.duration_seconds = 90
+    base.warmup_seconds = 15
+    base.drain_timeout_seconds = 30
+
+    vc = VariantConfig(
+        args=[],
+        per_node_args={
+            "1": ["--Xratem-enabled", "--Xratem-max-io-write=8000", "--Xratem-max-io-read=30000"]
+        },
+    )
+
+    results = []
+    all_ok = True
+    notes = []
+    for rep in (1, 2):
+        s = copy.deepcopy(base)
+        s.variants = {"mixed-1ratem-3vanilla": vc}
+        m, sm = run_resumable(
+            run_id=f"E11-mixed-r{rep}",
+            experiment="E11",
+            scenario=s,
+            variant="mixed-1ratem-3vanilla",
+            variant_config=vc,
+            repetition=rep,
+            queue_index=rep,
+            require_resource_vectors=True,
+        )
+        results.append((m, sm))
+        ex = sm.get("execution", {})
+        wall = m["timing"]["wall_seconds"]
+        invalid_blocks = ex.get("invalid_block_events", 0)
+        ok = m["status"] == "valid" and invalid_blocks == 0 and wall <= 240.0
+        all_ok = all_ok and ok
+        notes.append(
+            f"Rep {rep}: status={m['status']}, wall={wall:.1f}s (<=240s: {wall <= 240.0}), "
+            f"invalid_block_events={invalid_blocks}"
+        )
+        LOG.info(
+            "[E11 #%d] status=%s wall=%.1fs tps=%.1f late=%.1f%% rc=%d invalid_blk=%d import_p95=%.1fms",
+            rep,
+            m["status"],
+            wall,
+            sm.get("throughput", {}).get("confirmed_tps", 0.0),
+            sm.get("blocks", {}).get("late_blocks_pct", 0.0),
+            sm.get("consensus", {}).get("round_change_blocks", 0),
+            invalid_blocks,
+            ex.get("import_ms_p95") or 0.0,
+        )
+    _write_stage_md("E11", results, extra_notes=notes)
+    return all_ok, results
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "--stage",
+        choices=["gas_probe", "smoke", "E11", "gate_g1"],
+        required=True,
+    )
+    args = parser.parse_args()
+    logging.basicConfig(
+        level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s", datefmt="%H:%M:%S"
+    )
+
+    if args.stage == "gas_probe":
+        run_gas_probe()
+    elif args.stage == "smoke":
+        ok, _ = run_smoke_suite()
+        sys.exit(0 if ok else 1)
+    elif args.stage == "E11":
+        ok, _ = run_e11()
+        sys.exit(0 if ok else 1)
+    elif args.stage == "gate_g1":
+        ok_smoke, _ = run_smoke_suite()
+        ok_e11, _ = run_e11()
+        subprocess.run(
+            [sys.executable, str(BENCH_DIR / "analyze_paper.py"), str(RUNS_ROOT)],
+            check=True,
+        )
+        LOG.info("Gate G1 summary: smoke=%s, E11=%s", ok_smoke, ok_e11)
+        sys.exit(0 if (ok_smoke and ok_e11) else 1)
+
+
+if __name__ == "__main__":
+    main()

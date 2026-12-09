@@ -277,6 +277,7 @@ public class BlockTransactionSelector implements BlockTransactionSelectionServic
    *     evaluation.
    */
   public TransactionSelectionResults buildTransactionListForBlock() {
+    final long selectionStartNanos = System.nanoTime();
     if (maybeRatemContext.isPresent()) {
       final OperationTimer.TimingContext ratemTimer =
           maybeRatemContext.get().metrics().startSelectionTimer();
@@ -285,9 +286,16 @@ public class BlockTransactionSelector implements BlockTransactionSelectionServic
       } finally {
         ratemTimer.stopTimer();
       }
-      logRatemSelectionSummary();
+      final double durationMs = (System.nanoTime() - selectionStartNanos) / 1_000_000.0;
+      logRatemSelectionSummary(durationMs);
     } else {
       blockSelectionContext.transactionPool().selectTransactions(this::timeLimitedSelection);
+      final double durationMs = (System.nanoTime() - selectionStartNanos) / 1_000_000.0;
+      LOG.info(
+          "Block {} selection completed: included={}, durationMs={}",
+          blockSelectionContext.pendingBlockHeader().getNumber(),
+          transactionSelectionResults.getSelectedTransactions().size(),
+          String.format(java.util.Locale.ROOT, "%.3f", durationMs));
     }
     LOG.atTrace()
         .setMessage("Transaction selection result {}")
@@ -296,18 +304,41 @@ public class BlockTransactionSelector implements BlockTransactionSelectionServic
     return transactionSelectionResults;
   }
 
-  private void logRatemSelectionSummary() {
+  private void logRatemSelectionSummary(final double durationMs) {
     final RatemContext ratemContext = maybeRatemContext.get();
     final RatemResourceBudgetTransactionSelector ratemSelector = maybeRatemSelector.get();
-    final var budget = ratemContext.configuration().blockBudget();
+    final var config = ratemContext.configuration();
+    final var budget = config.blockBudget();
     final var used = ratemSelector.getUsedResources();
+    if (config.measureOnly()) {
+      LOG.info(
+          "RATEM measure-only block {} selection completed: included={}, durationMs={}, resources={}",
+          blockSelectionContext.pendingBlockHeader().getNumber(),
+          transactionSelectionResults.getSelectedTransactions().size(),
+          String.format(java.util.Locale.ROOT, "%.3f", durationMs),
+          used.toUtilizationString(budget));
+      return;
+    }
     ratemContext.metrics().recordBlockUtilization(used, budget);
-    LOG.info(
-        "RATEM block {} selection completed: included={}, deferred={}, resources={}",
-        blockSelectionContext.pendingBlockHeader().getNumber(),
-        transactionSelectionResults.getSelectedTransactions().size(),
-        ratemSelector.getDeferredCount(),
-        used.toUtilizationString(budget));
+    if (config.isCalibratedTimeMode()) {
+      LOG.info(
+          "RATEM block {} selection completed: included={}, deferred={}, durationMs={}, estimatedTimeMs={}, timeBudgetMs={}, resources={}",
+          blockSelectionContext.pendingBlockHeader().getNumber(),
+          transactionSelectionResults.getSelectedTransactions().size(),
+          ratemSelector.getDeferredCount(),
+          String.format(java.util.Locale.ROOT, "%.3f", durationMs),
+          String.format(java.util.Locale.ROOT, "%.3f", ratemSelector.getEstimatedTimeMs()),
+          config.timeModel().get().timeBudgetMs(),
+          used.toUtilizationString(budget));
+    } else {
+      LOG.info(
+          "RATEM block {} selection completed: included={}, deferred={}, durationMs={}, resources={}",
+          blockSelectionContext.pendingBlockHeader().getNumber(),
+          transactionSelectionResults.getSelectedTransactions().size(),
+          ratemSelector.getDeferredCount(),
+          String.format(java.util.Locale.ROOT, "%.3f", durationMs),
+          used.toUtilizationString(budget));
+    }
   }
 
   public void cancel() {
@@ -324,6 +355,7 @@ public class BlockTransactionSelector implements BlockTransactionSelectionServic
 
     final List<PendingTransaction> candidatePendingTransactions =
         maybeRatemContext
+            .filter(ratemContext -> ratemContext.configuration().enabled())
             .map(
                 ratemContext ->
                     RatemCandidateOrdering.order(

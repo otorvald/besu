@@ -1,0 +1,21 @@
+{
+  "name": "cpu_heavy",
+  "description": "70% cpu(N) matched in gas to io_write(100) + 30% plain transfers: separates CPU execution cost from state-write cost at comparable gas.",
+  "nodes": 4,
+  "block_period_seconds": 2,
+  "request_timeout_seconds": 4,
+  "senders": 500,
+  "rate_tps": 100,
+  "duration_seconds": 90,
+  "warmup_seconds": 15,
+  "drain_timeout_seconds": 30,
+  "runtime": "docker",
+  "workload": [
+    {"type": "cpu", "weight": 70, "size": 3250, "priority_fee_gwei": [5, 10]},
+    {"type": "transfer", "weight": 30, "priority_fee_gwei": [1, 2]}
+  ],
+  "variants": {
+    "vanilla": [],
+    "ratem": ["--Xratem-enabled"]
+  }
+}

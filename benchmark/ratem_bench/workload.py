@@ -1,10 +1,13 @@
 """Accounts, contracts deployment and generation / submission of the transaction load."""
 
 import asyncio
+import gzip
+import hashlib
+import json
 import random
 import time
 from concurrent.futures import ProcessPoolExecutor
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from pathlib import Path
 
 from eth_abi import encode
@@ -21,7 +24,7 @@ CONTRACTS_PATH = Path(__file__).resolve().parent.parent / "contracts" / "LoadTar
 SOLC_VERSION = "0.8.20"
 FUNDING_WEI = 10**27
 GWEI = 10**9
-PREFILL_SLOTS_PER_TX = 500
+PREFILL_SLOTS_PER_TX = 250
 RECIPIENTS = 1000
 
 
@@ -70,6 +73,7 @@ class SignedTx:
     hash: str
     raw: str
     priority_fee: int
+    phase: str = ""
 
 
 @dataclass
@@ -81,6 +85,9 @@ class SubmitRecord:
     submitted_at: float
     acked_at: float
     error: str | None
+    sender: str = ""
+    priority_fee: int = 0
+    phase: str = ""
 
 
 def setup_contracts(scenario: Scenario, accounts: Accounts, rpc_url: str) -> Targets:
@@ -116,25 +123,31 @@ def setup_contracts(scenario: Scenario, accounts: Accounts, rpc_url: str) -> Tar
     ).contractAddress
     token = send({"data": "0x" + by_name["MiniToken"]["bin"], "gas": 3_000_000}).contractAddress
 
+    all_items = scenario.all_workload_items()
     prefill = 0
-    if any(item.type == "io_read" for item in scenario.workload):
-        prefill = max(item.size for item in scenario.workload if item.type == "io_read") * 20
+    if any(item.type == "io_read" for item in all_items):
+        prefill = max(item.size for item in all_items if item.type == "io_read") * 20
         for _ in range(0, prefill, PREFILL_SLOTS_PER_TX):
             send(
                 {
                     "to": load_target,
                     "data": SEL_WRITE_SLOTS + encode(["uint256"], [PREFILL_SLOTS_PER_TX]),
-                    "gas": 15_000_000,
+                    "gas": 7_000_000,
                 }
             )
 
     targets = Targets(load_target, token, prefill, {})
     probe = accounts.senders[0].address
-    for item in scenario.workload:
+    seen_keys: set[str] = set()
+    for item in all_items:
+        k = _key(item)
+        if k in seen_keys:
+            continue
+        seen_keys.add(k)
         to, data, value = _call_for(item, targets, random.Random(0))
         estimate = w3.eth.estimate_gas({"from": probe, "to": to, "data": data, "value": value})
         gas = int(estimate * scenario.gas_limit_multiplier)
-        targets.gas_limits[_key(item)] = max(gas, 21_000)
+        targets.gas_limits[k] = max(gas, 21_000)
     return targets
 
 
@@ -177,39 +190,97 @@ def _sign(args) -> tuple[str, str]:
 
 
 def build_load(scenario: Scenario, accounts: Accounts, targets: Targets) -> list[SignedTx]:
-    """Generates and pre-signs the whole load, so signing does not limit the injection rate."""
+    """Generates and pre-signs the whole load (single-phase or multi-phase), so signing does
+    not limit the injection rate."""
     rng = random.Random(scenario.seed)
-    weights = [item.weight for item in scenario.workload]
     nonces = [0] * len(accounts.senders)
     unsigned = []
-    for i in range(scenario.total_transactions):
-        item = rng.choices(scenario.workload, weights)[0]
-        sender_index = i % len(accounts.senders)
-        sender = accounts.senders[sender_index]
-        to, data, value = _call_for(item, targets, rng)
-        priority_fee = int(rng.uniform(*item.priority_fee_gwei) * GWEI)
-        tx = {
-            "chainId": scenario.chain_id,
-            "type": 2,
-            "nonce": nonces[sender_index],
-            "to": to,
-            "value": value,
-            "data": data,
-            "gas": targets.gas_limits[_key(item)],
-            "maxFeePerGas": int(scenario.max_fee_gwei * GWEI),
-            "maxPriorityFeePerGas": priority_fee,
-        }
-        nonces[sender_index] += 1
-        unsigned.append((i, item.type, sender.address, priority_fee, tx, sender.key))
+
+    if scenario.phases:
+        total_phase_dur = sum(p.duration_seconds for p in scenario.phases)
+        phase_slices: list[tuple[str, list[WorkloadItem], int]] = []
+        allocated = 0
+        for idx, phase in enumerate(scenario.phases):
+            if idx == len(scenario.phases) - 1:
+                count = scenario.total_transactions - allocated
+            else:
+                count = int(round(scenario.total_transactions * phase.duration_seconds / total_phase_dur))
+            allocated += count
+            phase_slices.append((phase.name, phase.workload, max(0, count)))
+    else:
+        phase_slices = [("", scenario.workload, scenario.total_transactions)]
+
+    tx_index = 0
+    for phase_name, items, count in phase_slices:
+        weights = [item.weight for item in items]
+        for _ in range(count):
+            item = rng.choices(items, weights)[0]
+            sender_index = tx_index % len(accounts.senders)
+            sender = accounts.senders[sender_index]
+            to, data, value = _call_for(item, targets, rng)
+            priority_fee = int(rng.uniform(*item.priority_fee_gwei) * GWEI)
+            tx = {
+                "chainId": scenario.chain_id,
+                "type": 2,
+                "nonce": nonces[sender_index],
+                "to": to,
+                "value": value,
+                "data": data,
+                "gas": targets.gas_limits[_key(item)],
+                "maxFeePerGas": int(scenario.max_fee_gwei * GWEI),
+                "maxPriorityFeePerGas": priority_fee,
+            }
+            nonces[sender_index] += 1
+            unsigned.append((tx_index, item.type, phase_name, sender.address, priority_fee, tx, sender.key))
+            tx_index += 1
 
     with ProcessPoolExecutor() as pool:
         signatures = list(
             pool.map(_sign, [(tx, key) for *_, tx, key in unsigned], chunksize=256)
         )
     return [
-        SignedTx(i, tx_type, sender, tx_hash, raw, fee)
-        for (i, tx_type, sender, fee, _, _), (tx_hash, raw) in zip(unsigned, signatures)
+        SignedTx(i, tx_type, sender, tx_hash, raw, fee, phase=phase_name)
+        for (i, tx_type, phase_name, sender, fee, _, _), (tx_hash, raw) in zip(unsigned, signatures)
     ]
+
+
+def save_signed_load(path: Path, signed: list[SignedTx], meta: dict) -> str:
+    """Saves pre-signed transactions to a deterministic gzipped JSONL file and returns its SHA-256."""
+    import io
+
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(".tmp")
+    with open(tmp, "wb") as raw_f:
+        with gzip.GzipFile(filename="", mode="wb", fileobj=raw_f, mtime=0) as gz:
+            with io.TextIOWrapper(gz, encoding="utf-8") as f:
+                f.write(json.dumps({"_meta": meta}, sort_keys=True) + "\n")
+                for tx in signed:
+                    f.write(json.dumps(asdict(tx), sort_keys=True) + "\n")
+    tmp.replace(path)
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def load_signed_load(path: Path) -> tuple[list[SignedTx], dict, str]:
+    """Loads pre-signed transactions from disk and returns (signed_txs, meta, sha256)."""
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            h.update(chunk)
+    digest = h.hexdigest()
+    meta: dict = {}
+    signed: list[SignedTx] = []
+    with gzip.open(path, "rt", encoding="utf-8") as f:
+        for line in f:
+            row = json.loads(line)
+            if "_meta" in row:
+                meta = row["_meta"]
+            else:
+                signed.append(SignedTx(**row))
+    return signed, meta, digest
 
 
 async def submit_load(
@@ -236,13 +307,24 @@ async def submit_load(
             finally:
                 semaphore.release()
             records.append(
-                SubmitRecord(tx.index, tx.type, tx.hash, node + 1, submitted_at, time.time(), error)
+                SubmitRecord(
+                    tx.index,
+                    tx.type,
+                    tx.hash,
+                    node + 1,
+                    submitted_at,
+                    time.time(),
+                    error,
+                    sender=tx.sender,
+                    priority_fee=tx.priority_fee,
+                    phase=tx.phase,
+                )
             )
 
-        start = time.time()
+        start = time.monotonic()
         tasks = []
         for tx in signed:
-            delay = start + tx.index / scenario.rate_tps - time.time()
+            delay = start + tx.index / scenario.rate_tps - time.monotonic()
             if delay > 0:
                 await asyncio.sleep(delay)
             await semaphore.acquire()

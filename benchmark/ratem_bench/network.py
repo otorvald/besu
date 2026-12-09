@@ -13,7 +13,7 @@ from pathlib import Path
 import requests
 
 from . import docker_runtime
-from .config import Scenario
+from .config import Scenario, VariantConfig
 
 P2P_BASE_PORT = 31000
 RPC_BASE_PORT = 18540
@@ -36,6 +36,7 @@ class Node:
     container_pid: int | None = None
     cpuset: str | None = None
     log_follower: subprocess.Popen | None = None
+    cli_args: list[str] = field(default_factory=list)
 
     @property
     def pid(self) -> int:
@@ -67,9 +68,29 @@ class Network:
     scenario: Scenario
     run_dir: Path
     besu_bin: Path
-    extra_args: list[str]
+    extra_args: list[str] | VariantConfig
     funded_accounts: dict[str, int]
     nodes: list[Node] = field(default_factory=list)
+
+    @property
+    def variant_config(self) -> VariantConfig:
+        return VariantConfig.parse(self.extra_args)
+
+    @property
+    def gas_limit(self) -> str:
+        return self.variant_config.gas_limit or self.scenario.gas_limit
+
+    def node_extra_args(self, node: Node, in_docker: bool = False) -> list[str]:
+        vc = self.variant_config
+        args = vc.args_for_node(node.index)
+        if vc.alpha_file:
+            src = Path(vc.alpha_file).resolve()
+            dst = node.data_dir / "ratem-alpha.json"
+            shutil.copy(src, dst)
+            alpha_arg_path = "/data/ratem-alpha.json" if in_docker else str(dst.resolve())
+            if not any(a.startswith("--Xratem-alpha-file") for a in args):
+                args.append(f"--Xratem-alpha-file={alpha_arg_path}")
+        return args
 
     def generate(self) -> None:
         """Generates genesis and validator keys with the Besu operator tool."""
@@ -103,7 +124,7 @@ class Network:
                 "config": genesis_config,
                 "nonce": "0x0",
                 "timestamp": "0x0",
-                "gasLimit": s.gas_limit,
+                "gasLimit": self.gas_limit,
                 "difficulty": "0x1",
                 "mixHash": "0x63746963616c2062797a616e74696e65206661756c7420746f6c6572616e6365",
                 "coinbase": "0x0000000000000000000000000000000000000000",
@@ -182,12 +203,13 @@ class Network:
                 "--discovery-enabled=false",
                 "--color-enabled=false",
                 *self.scenario.besu_args,
-                *self.extra_args,
+                *self.node_extra_args(node, in_docker=False),
             ]
             # static peering, so all validators connect without discovery
             static_nodes = [n.enode for n in self.nodes if n is not node]
             (node.data_dir / "static-nodes.json").write_text(json.dumps(static_nodes))
             args.append(f"--static-nodes-file={node.data_dir / 'static-nodes.json'}")
+            node.cli_args = list(args[1:])
 
             node.log_path = node.data_dir.parent / "besu.log"
             log_file = open(node.log_path, "w")
@@ -204,6 +226,7 @@ class Network:
     def _wait_ready(self, timeout: float) -> None:
         deadline = time.time() + timeout
         expected_peers = len(self.nodes) - 1
+        initial_head: int | None = None
         while time.time() < deadline:
             for node in self.nodes:
                 code = node.exit_code()
@@ -217,11 +240,17 @@ class Network:
                     and int(_rpc(n.rpc_url, "net_peerCount"), 16) >= expected_peers
                     for n in self.nodes
                 )
-                if ready and int(_rpc(self.nodes[0].rpc_url, "eth_blockNumber"), 16) >= 2:
-                    return
+                head_hex = _rpc(self.nodes[0].rpc_url, "eth_blockNumber")
+                if head_hex is not None:
+                    head = int(head_hex, 16)
+                    if initial_head is None:
+                        initial_head = head
+                    target_head = max(2, initial_head + 1)
+                    if ready and head >= target_head:
+                        return
             except (requests.RequestException, TypeError, ValueError):
                 pass
-            time.sleep(1)
+            time.sleep(0.5)
         raise TimeoutError("Network did not become ready in time")
 
     def stop(self) -> None:

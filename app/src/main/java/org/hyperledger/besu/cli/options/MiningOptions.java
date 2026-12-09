@@ -35,11 +35,14 @@ import org.hyperledger.besu.ethereum.core.ImmutableMiningConfiguration;
 import org.hyperledger.besu.ethereum.core.ImmutableMiningConfiguration.MutableInitValues;
 import org.hyperledger.besu.ethereum.core.MiningConfiguration;
 import org.hyperledger.besu.ethereum.core.ratem.RatemConfiguration;
+import org.hyperledger.besu.ethereum.core.ratem.RatemTimeModel;
 import org.hyperledger.besu.ethereum.core.ratem.ResourceVector;
 import org.hyperledger.besu.plugin.services.TransactionSelectionService;
 import org.hyperledger.besu.util.number.PositiveNumber;
 
+import java.nio.file.Path;
 import java.util.List;
+import java.util.Optional;
 import java.util.OptionalInt;
 
 import jakarta.validation.constraints.Positive;
@@ -219,6 +222,30 @@ public class MiningOptions implements CLIOptions<MiningConfiguration> {
         description =
             "RATEM max number of consecutive transactions deferred for the resource budget, before completing the block (default: ${DEFAULT-VALUE})")
     private Integer ratemMaxSkippedTxs = RatemConfiguration.DEFAULT_MAX_SKIPPED_TRANSACTIONS;
+
+    @CommandLine.Option(
+        hidden = true,
+        names = {"--Xratem-measure-only"},
+        paramLabel = "<Boolean>",
+        description =
+            "Attach the RATEM resource tracer to log block resource vectors without reordering or enforcing any budget, QBFT only (default: ${DEFAULT-VALUE})",
+        fallbackValue = "true",
+        arity = "0..1")
+    private Boolean ratemMeasureOnly = false;
+
+    @CommandLine.Option(
+        hidden = true,
+        names = {"--Xratem-time-budget-ms"},
+        description =
+            "RATEM calibrated block execution time budget on the leader in milliseconds (requires --Xratem-alpha-file; default when alpha file is set: 1600)")
+    private Long ratemTimeBudgetMs = null;
+
+    @CommandLine.Option(
+        hidden = true,
+        names = {"--Xratem-alpha-file"},
+        description =
+            "Path to JSON file containing calibrated RATEM linear time-model coefficients (enables ratem-cal mode)")
+    private Path ratemAlphaFile = null;
   }
 
   private TransactionSelectionService transactionSelectionService;
@@ -332,7 +359,30 @@ public class MiningOptions implements CLIOptions<MiningConfiguration> {
 
   private void validateRatemOptions(
       final CommandLine commandLine, final GenesisConfigOptions genesisConfigOptions) {
+    if (unstableOptions.ratemEnabled && unstableOptions.ratemMeasureOnly) {
+      throw new ParameterException(
+          commandLine, "--Xratem-enabled and --Xratem-measure-only cannot be used together");
+    }
+    if (unstableOptions.ratemMeasureOnly) {
+      if (!genesisConfigOptions.isQbft()) {
+        throw new ParameterException(
+            commandLine, "--Xratem-measure-only can only be used with QBFT networks");
+      }
+      if (unstableOptions.ratemTimeBudgetMs != null || unstableOptions.ratemAlphaFile != null) {
+        throw new ParameterException(
+            commandLine,
+            "--Xratem-time-budget-ms and --Xratem-alpha-file cannot be used with --Xratem-measure-only");
+      }
+      return;
+    }
     if (!unstableOptions.ratemEnabled) {
+      if (unstableOptions.ratemTimeBudgetMs != null) {
+        throw new ParameterException(
+            commandLine, "--Xratem-time-budget-ms requires --Xratem-enabled and --Xratem-alpha-file");
+      }
+      if (unstableOptions.ratemAlphaFile != null) {
+        throw new ParameterException(commandLine, "--Xratem-alpha-file requires --Xratem-enabled");
+      }
       return;
     }
     if (!genesisConfigOptions.isQbft()) {
@@ -353,6 +403,24 @@ public class MiningOptions implements CLIOptions<MiningConfiguration> {
     }
     if (unstableOptions.ratemMaxSkippedTxs <= 0) {
       throw new ParameterException(commandLine, "--Xratem-max-skipped-txs must be positive");
+    }
+    if (unstableOptions.ratemTimeBudgetMs != null && unstableOptions.ratemAlphaFile == null) {
+      throw new ParameterException(
+          commandLine, "--Xratem-time-budget-ms requires --Xratem-alpha-file");
+    }
+    if (unstableOptions.ratemTimeBudgetMs != null && unstableOptions.ratemTimeBudgetMs <= 0) {
+      throw new ParameterException(commandLine, "--Xratem-time-budget-ms must be positive");
+    }
+    if (unstableOptions.ratemAlphaFile != null) {
+      final long effectiveBudgetMs =
+          unstableOptions.ratemTimeBudgetMs != null
+              ? unstableOptions.ratemTimeBudgetMs
+              : RatemTimeModel.DEFAULT_TIME_BUDGET_MS;
+      try {
+        RatemTimeModel.fromJsonFile(unstableOptions.ratemAlphaFile, effectiveBudgetMs);
+      } catch (final IllegalArgumentException e) {
+        throw new ParameterException(commandLine, e.getMessage(), e);
+      }
     }
   }
 
@@ -385,12 +453,19 @@ public class MiningOptions implements CLIOptions<MiningConfiguration> {
 
     final RatemConfiguration ratemConfiguration = miningConfiguration.getRatemConfiguration();
     miningOptions.unstableOptions.ratemEnabled = ratemConfiguration.enabled();
+    miningOptions.unstableOptions.ratemMeasureOnly = ratemConfiguration.measureOnly();
     miningOptions.unstableOptions.ratemMaxCpu = ratemConfiguration.blockBudget().cpuCost();
     miningOptions.unstableOptions.ratemMaxIoRead = ratemConfiguration.blockBudget().ioReadCost();
     miningOptions.unstableOptions.ratemMaxIoWrite = ratemConfiguration.blockBudget().ioWriteCost();
     miningOptions.unstableOptions.ratemMaxMemory = ratemConfiguration.blockBudget().memoryCost();
     miningOptions.unstableOptions.ratemAgingAlpha = ratemConfiguration.agingFactorAlpha();
     miningOptions.unstableOptions.ratemMaxSkippedTxs = ratemConfiguration.maxSkippedTransactions();
+    ratemConfiguration
+        .timeModel()
+        .ifPresent(m -> miningOptions.unstableOptions.ratemTimeBudgetMs = m.timeBudgetMs());
+    ratemConfiguration
+        .alphaFile()
+        .ifPresent(p -> miningOptions.unstableOptions.ratemAlphaFile = p);
 
     miningConfiguration.getTargetGasLimit().ifPresent(tgl -> miningOptions.targetGasLimit = tgl);
     return miningOptions;
@@ -437,17 +512,34 @@ public class MiningOptions implements CLIOptions<MiningConfiguration> {
   }
 
   private RatemConfiguration createRatemConfiguration() {
+    if (unstableOptions.ratemMeasureOnly) {
+      return RatemConfiguration.MEASURE_ONLY;
+    }
     if (!unstableOptions.ratemEnabled) {
       return RatemConfiguration.DISABLED;
     }
-    return RatemConfiguration.enabled(
+    final ResourceVector blockBudget =
         new ResourceVector(
             unstableOptions.ratemMaxCpu,
             unstableOptions.ratemMaxIoRead,
             unstableOptions.ratemMaxIoWrite,
-            unstableOptions.ratemMaxMemory),
-        unstableOptions.ratemAgingAlpha,
-        unstableOptions.ratemMaxSkippedTxs);
+            unstableOptions.ratemMaxMemory);
+    if (unstableOptions.ratemAlphaFile != null) {
+      final long effectiveBudgetMs =
+          unstableOptions.ratemTimeBudgetMs != null
+              ? unstableOptions.ratemTimeBudgetMs
+              : RatemTimeModel.DEFAULT_TIME_BUDGET_MS;
+      final RatemTimeModel timeModel =
+          RatemTimeModel.fromJsonFile(unstableOptions.ratemAlphaFile, effectiveBudgetMs);
+      return RatemConfiguration.calibrated(
+          blockBudget,
+          unstableOptions.ratemAgingAlpha,
+          unstableOptions.ratemMaxSkippedTxs,
+          timeModel,
+          Optional.of(unstableOptions.ratemAlphaFile));
+    }
+    return RatemConfiguration.enabled(
+        blockBudget, unstableOptions.ratemAgingAlpha, unstableOptions.ratemMaxSkippedTxs);
   }
 
   @Override

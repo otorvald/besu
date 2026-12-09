@@ -19,13 +19,20 @@ import org.hyperledger.besu.consensus.qbft.core.types.QbftBlockValidator;
 import org.hyperledger.besu.ethereum.BlockProcessingResult;
 import org.hyperledger.besu.ethereum.BlockValidator;
 import org.hyperledger.besu.ethereum.ProtocolContext;
+import org.hyperledger.besu.ethereum.core.Block;
 import org.hyperledger.besu.ethereum.mainnet.HeaderValidationMode;
 import org.hyperledger.besu.ethereum.mainnet.block.access.list.BlockAccessList;
 
+import java.util.Locale;
 import java.util.Optional;
+
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 /** Adaptor class to allow a {@link BlockValidator} to be used as a {@link QbftBlockValidator}. */
 public class QbftBlockValidatorAdaptor implements QbftBlockValidator {
+
+  private static final Logger LOG = LoggerFactory.getLogger(QbftBlockValidatorAdaptor.class);
 
   private final BlockValidator blockValidator;
   private final ProtocolContext protocolContext;
@@ -45,14 +52,25 @@ public class QbftBlockValidatorAdaptor implements QbftBlockValidator {
   @Override
   public ValidationResult validateBlock(
       final QbftBlock block, final Optional<BlockAccessList> blockAccessList) {
+    final Block besuBlock = AdaptorUtil.toBesuBlock(block);
+    final long startNanos = System.nanoTime();
     final BlockProcessingResult blockProcessingResult =
         blockValidator.validateAndProcessBlock(
             protocolContext,
-            AdaptorUtil.toBesuBlock(block),
+            besuBlock,
             HeaderValidationMode.LIGHT,
             HeaderValidationMode.FULL,
             blockAccessList,
             false);
+    final double durationMs = (System.nanoTime() - startNanos) / 1_000_000.0;
+    LOG.info(
+        "QBFT block {} validation completed: hash={}, txs={}, gasUsed={}, valid={}, durationMs={}",
+        besuBlock.getHeader().getNumber(),
+        besuBlock.getHash(),
+        besuBlock.getBody().getTransactions().size(),
+        besuBlock.getHeader().getGasUsed(),
+        blockProcessingResult.isSuccessful(),
+        String.format(Locale.ROOT, "%.3f", durationMs));
     return new ValidationResult(
         blockProcessingResult.isSuccessful(), blockProcessingResult.errorMessage);
   }

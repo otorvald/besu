@@ -1,0 +1,49 @@
+{
+  "name": "phased_mix",
+  "description": "Main H1 scenario: 4 equal phases (transfers -> io_write_heavy -> cpu_heavy -> transfers) at constant offered rate. No single static gas limit fits every phase.",
+  "nodes": 4,
+  "block_period_seconds": 2,
+  "request_timeout_seconds": 4,
+  "senders": 500,
+  "rate_tps": 150,
+  "duration_seconds": 90,
+  "warmup_seconds": 15,
+  "drain_timeout_seconds": 30,
+  "runtime": "docker",
+  "phases": [
+    {
+      "name": "transfers_1",
+      "duration_seconds": 22.5,
+      "workload": [
+        {"type": "transfer", "weight": 100, "priority_fee_gwei": [1, 2]}
+      ]
+    },
+    {
+      "name": "io_write_heavy",
+      "duration_seconds": 22.5,
+      "workload": [
+        {"type": "io_write", "weight": 70, "size": 100, "priority_fee_gwei": [5, 10]},
+        {"type": "transfer", "weight": 30, "priority_fee_gwei": [1, 2]}
+      ]
+    },
+    {
+      "name": "cpu_heavy",
+      "duration_seconds": 22.5,
+      "workload": [
+        {"type": "cpu", "weight": 70, "size": 3250, "priority_fee_gwei": [5, 10]},
+        {"type": "transfer", "weight": 30, "priority_fee_gwei": [1, 2]}
+      ]
+    },
+    {
+      "name": "transfers_2",
+      "duration_seconds": 22.5,
+      "workload": [
+        {"type": "transfer", "weight": 100, "priority_fee_gwei": [1, 2]}
+      ]
+    }
+  ],
+  "variants": {
+    "vanilla": [],
+    "ratem": ["--Xratem-enabled"]
+  }
+}

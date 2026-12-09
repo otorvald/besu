@@ -1,0 +1,21 @@
+{
+  "name": "read_heavy",
+  "description": "P2 scenario: 70% io_read(200) + 30% plain transfers.",
+  "nodes": 4,
+  "block_period_seconds": 2,
+  "request_timeout_seconds": 4,
+  "senders": 500,
+  "rate_tps": 100,
+  "duration_seconds": 90,
+  "warmup_seconds": 15,
+  "drain_timeout_seconds": 30,
+  "runtime": "docker",
+  "workload": [
+    {"type": "io_read", "weight": 70, "size": 200, "priority_fee_gwei": [3, 6]},
+    {"type": "transfer", "weight": 30, "priority_fee_gwei": [1, 2]}
+  ],
+  "variants": {
+    "vanilla": [],
+    "ratem": ["--Xratem-enabled"]
+  }
+}
