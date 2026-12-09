@@ -188,14 +188,15 @@ public abstract class MiningConfiguration {
   }
 
   public Duration getBlockTxsSelectionMaxTime(final boolean isPoS) {
-    if (!isPoS) {
-      final var maybeBlockPeriodSeconds = getMutableRuntimeValues().blockPeriodSeconds;
-      if (maybeBlockPeriodSeconds.isPresent()) {
-        return Duration.ofMillis(
-            (TimeUnit.SECONDS.toMillis(maybeBlockPeriodSeconds.getAsInt())
-                    * getPoaBlockTxsSelectionMaxTime().getValue())
-                / 100);
-      }
+    final var maybeBlockPeriodSeconds = getMutableRuntimeValues().blockPeriodSeconds;
+    if (maybeBlockPeriodSeconds.isPresent()
+        && (!isPoS
+            || !getPoaBlockTxsSelectionMaxTime()
+                .equals(DEFAULT_POA_BLOCK_TXS_SELECTION_MAX_TIME))) {
+      return Duration.ofMillis(
+          (TimeUnit.SECONDS.toMillis(maybeBlockPeriodSeconds.getAsInt())
+                  * getPoaBlockTxsSelectionMaxTime().getValue())
+              / 100);
     }
 
     return Duration.ofMillis(getPosBlockTxsSelectionMaxTime().getValue());
