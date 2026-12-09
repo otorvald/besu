@@ -57,3 +57,5 @@ venv/
 
 # Benchmark results
 benchmark/results/
+benchmark/PAPER_RUNS/
+benchmark/PAPER_RUNS.tar.zst
