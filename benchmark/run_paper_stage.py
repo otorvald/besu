@@ -399,11 +399,243 @@ def run_e0_a() -> tuple[bool, list[tuple[dict, dict]]]:
     return all_ok, results
 
 
+def _mgas_hex(mgas: int) -> str:
+    return hex(int(mgas) * 1_000_000)
+
+
+def _is_stable(sm: dict, max_late_pct: float = 1.0) -> bool:
+    late = (sm.get("blocks") or {}).get("late_blocks_pct")
+    rc = (sm.get("consensus") or {}).get("round_change_blocks", 0)
+    return late is not None and late <= max_late_pct and rc == 0
+
+
+def run_e0_b() -> tuple[bool, list[tuple[dict, dict]]]:
+    """Batch B2 (~25-30 min): E0.b gas limits G_io, G_tr + vanilla-timebound sweep."""
+    results: list[tuple[dict, dict]] = []
+    q_idx = 0
+    all_ok = True
+
+    def run_gas_point(scen_name: str, rate: float, mgas: int, tag: str, concurrency: int = 256) -> tuple[dict, dict]:
+        nonlocal q_idx, all_ok
+        q_idx += 1
+        s = Scenario.load(SCENARIOS_DIR / f"{scen_name}.json")
+        s.runtime = "docker"
+        s.rate_tps = rate
+        s.duration_seconds = 60
+        s.warmup_seconds = 10
+        s.drain_timeout_seconds = 30
+        s.send_concurrency = concurrency
+        vc = VariantConfig(args=[], gas_limit=_mgas_hex(mgas))
+        vname = f"vanilla-gas-{mgas}M"
+        s.variants = {vname: vc}
+        run_id = f"E0b-{tag}-{mgas}M"
+        m, sm = run_resumable(
+            run_id=run_id,
+            experiment="E0b",
+            scenario=s,
+            variant=vname,
+            variant_config=vc,
+            repetition=1,
+            queue_index=q_idx,
+            extra_manifest={"sweep": tag, "gas_limit_mgas": mgas},
+        )
+        results.append((m, sm))
+        if m["status"] != "valid":
+            all_ok = False
+        return m, sm
+
+    # 1. G_io on io_heavy_mixed @ 300 tx/s
+    io_tested: dict[int, tuple[dict, dict]] = {}
+    for mgas in (60, 120, 240, 360, 480):
+        io_tested[mgas] = run_gas_point("io_heavy_mixed", 300.0, mgas, "io")
+
+    # Up to 2 adaptive refinements around the stability boundary
+    for _ in range(2):
+        passing = sorted(g for g, (m, sm) in io_tested.items() if m["status"] == "valid" and _is_stable(sm, 1.0))
+        failing = sorted(g for g, (m, sm) in io_tested.items() if m["status"] == "valid" and not _is_stable(sm, 1.0))
+        if passing and failing:
+            lo = max(passing)
+            hi_candidates = [g for g in failing if g > lo]
+            if not hi_candidates:
+                break
+            hi = min(hi_candidates)
+            mid = int(round(((lo + hi) / 2.0) / 10.0) * 10)
+            if mid <= lo or mid >= hi or mid in io_tested:
+                break
+            io_tested[mid] = run_gas_point("io_heavy_mixed", 300.0, mid, "io")
+        elif passing and not failing:
+            nxt = max(passing) + 120
+            if nxt in io_tested:
+                break
+            io_tested[nxt] = run_gas_point("io_heavy_mixed", 300.0, nxt, "io")
+        elif failing and not passing:
+            nxt = max(15, min(failing) // 2)
+            if nxt in io_tested:
+                break
+            io_tested[nxt] = run_gas_point("io_heavy_mixed", 300.0, nxt, "io")
+
+    io_passing = sorted(g for g, (m, sm) in io_tested.items() if m["status"] == "valid" and _is_stable(sm, 1.0))
+    g_io_mgas = max(io_passing) if io_passing else min(io_tested)
+
+    # 2. G_tr on transfers_only @ 800 tx/s (saturated plain transfers)
+    tr_tested: dict[int, tuple[dict, dict]] = {}
+    for mgas in (15, 30, 60, 120, 240):
+        tr_tested[mgas] = run_gas_point("transfers_only", 800.0, mgas, "tr", concurrency=512)
+
+    for _ in range(2):
+        passing = sorted(g for g, (m, sm) in tr_tested.items() if m["status"] == "valid" and _is_stable(sm, 1.0))
+        failing = sorted(g for g, (m, sm) in tr_tested.items() if m["status"] == "valid" and not _is_stable(sm, 1.0))
+        if passing and failing:
+            lo = max(passing)
+            hi_candidates = [g for g in failing if g > lo]
+            if not hi_candidates:
+                break
+            hi = min(hi_candidates)
+            mid = int(round(((lo + hi) / 2.0) / 5.0) * 5)
+            if mid <= lo or mid >= hi or mid in tr_tested:
+                break
+            tr_tested[mid] = run_gas_point("transfers_only", 800.0, mid, "tr", concurrency=512)
+        else:
+            break
+
+    tr_passing = sorted(g for g, (m, sm) in tr_tested.items() if m["status"] == "valid" and _is_stable(sm, 1.0))
+    g_tr_mgas = max(tr_passing) if tr_passing else 240
+
+    # 3. vanilla-timebound sweep on io_heavy_mixed @ 300 tx/s
+    tb_tested: dict[int, tuple[dict, dict]] = {}
+    for pct in (10, 20, 30, 50):
+        q_idx += 1
+        s = Scenario.load(SCENARIOS_DIR / "io_heavy_mixed.json")
+        s.runtime = "docker"
+        s.rate_tps = 300.0
+        s.duration_seconds = 60
+        s.warmup_seconds = 10
+        s.drain_timeout_seconds = 30
+        vc = VariantConfig(args=[f"--poa-block-txs-selection-max-time={pct}"])
+        vname = f"vanilla-timebound-{pct}pct"
+        s.variants = {vname: vc}
+        run_id = f"E0b-tb-{pct}pct"
+        m, sm = run_resumable(
+            run_id=run_id,
+            experiment="E0b",
+            scenario=s,
+            variant=vname,
+            variant_config=vc,
+            repetition=1,
+            queue_index=q_idx,
+            extra_manifest={"sweep": "timebound", "poa_max_time_pct": pct},
+        )
+        results.append((m, sm))
+        tb_tested[pct] = (m, sm)
+        if m["status"] != "valid":
+            all_ok = False
+
+    tb_passing = sorted(p for p, (m, sm) in tb_tested.items() if m["status"] == "valid" and _is_stable(sm, 5.0))
+    if tb_passing:
+        best_tb_pct = max(tb_passing)
+    else:
+        # Pick the setting with lowest late_blocks_pct
+        best_tb_pct = min(
+            tb_tested.keys(),
+            key=lambda p: (tb_tested[p][1].get("blocks") or {}).get("late_blocks_pct", 100.0),
+        )
+
+    cal_dir = RUNS_ROOT / "calibration"
+    cal_dir.mkdir(parents=True, exist_ok=True)
+    baselines_payload = {
+        "G_io_mgas": g_io_mgas,
+        "G_io_hex": _mgas_hex(g_io_mgas),
+        "G_tr_mgas": g_tr_mgas,
+        "G_tr_hex": _mgas_hex(g_tr_mgas),
+        "vanilla_timebound_pct": best_tb_pct,
+        "vanilla_timebound_ms": int(2000 * best_tb_pct / 100),
+        "io_sweep": {
+            str(g): {
+                "status": m["status"],
+                "tps": (sm.get("throughput") or {}).get("confirmed_tps"),
+                "late_pct": (sm.get("blocks") or {}).get("late_blocks_pct"),
+                "rc_blocks": (sm.get("consensus") or {}).get("round_change_blocks"),
+                "import_p95_ms": (sm.get("execution") or {}).get("import_ms_p95"),
+                "gas_max_mgas": ((sm.get("blocks") or {}).get("gas_per_block_max") or 0) / 1e6,
+            }
+            for g, (m, sm) in sorted(io_tested.items())
+        },
+        "tr_sweep": {
+            str(g): {
+                "status": m["status"],
+                "tps": (sm.get("throughput") or {}).get("confirmed_tps"),
+                "late_pct": (sm.get("blocks") or {}).get("late_blocks_pct"),
+                "rc_blocks": (sm.get("consensus") or {}).get("round_change_blocks"),
+                "import_p95_ms": (sm.get("execution") or {}).get("import_ms_p95"),
+                "gas_max_mgas": ((sm.get("blocks") or {}).get("gas_per_block_max") or 0) / 1e6,
+            }
+            for g, (m, sm) in sorted(tr_tested.items())
+        },
+        "tb_sweep": {
+            str(p): {
+                "status": m["status"],
+                "tps": (sm.get("throughput") or {}).get("confirmed_tps"),
+                "late_pct": (sm.get("blocks") or {}).get("late_blocks_pct"),
+                "rc_blocks": (sm.get("consensus") or {}).get("round_change_blocks"),
+                "import_p95_ms": (sm.get("execution") or {}).get("import_ms_p95"),
+                "sel_mean_ms": (sm.get("execution") or {}).get("selection_ms_mean"),
+            }
+            for p, (m, sm) in sorted(tb_tested.items())
+        },
+    }
+    (cal_dir / "e0b_baselines.json").write_text(json.dumps(baselines_payload, indent=2))
+
+    md_lines = [
+        "# E0.b Baseline Calibration (`G_io`, `G_tr`, `vanilla-timebound`)",
+        "",
+        f"- **Selected `G_io`:** `{g_io_mgas} Mgas` (`{_mgas_hex(g_io_mgas)}`)",
+        f"- **Selected `G_tr`:** `{g_tr_mgas} Mgas` (`{_mgas_hex(g_tr_mgas)}`)",
+        f"- **Selected `vanilla-timebound`:** `--poa-block-txs-selection-max-time={best_tb_pct}` ({int(2000 * best_tb_pct / 100)} ms)",
+        "",
+        "## `io_heavy_mixed` @ 300 tx/s Gas Sweep",
+        "| Gas Limit (Mgas) | Status | TPS | Late (%) | RC blk | Import p95 (ms) | Max Gas Used (Mgas) |",
+        "|---|---|---|---|---|---|---|",
+    ]
+    for g, row in baselines_payload["io_sweep"].items():
+        md_lines.append(
+            f"| {g} | {row['status']} | {row['tps']:.1f} | {row['late_pct']:.1f} | {row['rc_blocks']} | {(row['import_p95_ms'] or 0):.1f} | {row['gas_max_mgas']:.1f} |"
+        )
+    md_lines += [
+        "",
+        "## `transfers_only` @ 800 tx/s Gas Sweep",
+        "| Gas Limit (Mgas) | Status | TPS | Late (%) | RC blk | Import p95 (ms) | Max Gas Used (Mgas) |",
+        "|---|---|---|---|---|---|---|",
+    ]
+    for g, row in baselines_payload["tr_sweep"].items():
+        md_lines.append(
+            f"| {g} | {row['status']} | {row['tps']:.1f} | {row['late_pct']:.1f} | {row['rc_blocks']} | {(row['import_p95_ms'] or 0):.1f} | {row['gas_max_mgas']:.1f} |"
+        )
+    md_lines += [
+        "",
+        "## `vanilla-timebound` (`io_heavy_mixed` @ 300 tx/s)",
+        "| Max Time (%) | Cap (ms) | Status | TPS | Late (%) | RC blk | Import p95 (ms) | Sel mean (ms) |",
+        "|---|---|---|---|---|---|---|---|",
+    ]
+    for p, row in baselines_payload["tb_sweep"].items():
+        md_lines.append(
+            f"| {p}% | {int(2000 * int(p) / 100)} | {row['status']} | {row['tps']:.1f} | {row['late_pct']:.1f} | {row['rc_blocks']} | {(row['import_p95_ms'] or 0):.1f} | {(row['sel_mean_ms'] or 0):.1f} |"
+        )
+    (cal_dir / "e0b_baselines.md").write_text("\n".join(md_lines) + "\n")
+
+    notes = [
+        f"G_io = {g_io_mgas} Mgas ({_mgas_hex(g_io_mgas)})",
+        f"G_tr = {g_tr_mgas} Mgas ({_mgas_hex(g_tr_mgas)})",
+        f"vanilla-timebound = {best_tb_pct}% ({int(2000 * best_tb_pct / 100)} ms)",
+    ]
+    _write_stage_md("E0_b", results, extra_notes=notes)
+    return all_ok, results
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
         "--stage",
-        choices=["gas_probe", "smoke", "E11", "gate_g1", "E0_a"],
+        choices=["gas_probe", "smoke", "E11", "gate_g1", "E0_a", "E0_b"],
         required=True,
     )
     args = parser.parse_args()
@@ -430,6 +662,9 @@ def main() -> None:
         sys.exit(0 if (ok_smoke and ok_e11) else 1)
     elif args.stage == "E0_a":
         ok, _ = run_e0_a()
+        sys.exit(0 if ok else 1)
+    elif args.stage == "E0_b":
+        ok, _ = run_e0_b()
         sys.exit(0 if ok else 1)
 
 
